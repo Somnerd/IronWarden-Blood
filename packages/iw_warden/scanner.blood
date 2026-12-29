@@ -1,0 +1,1115 @@
+namespace iw.warden
+
+/// Internal span candidate prior to overlap resolution.
+struct Candidate {
+    start: u64,
+    end: u64,
+    rule_id: str,
+    prefix: str,
+    category: iw.core.PiiCategory,
+    action: iw.core.EnforcementAction,
+    priority: u64,
+}
+
+fn is_digit_b(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+fn is_upper_b(b: u8) -> bool { b >= 65u8 && b <= 90u8 }
+fn is_lower_b(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+fn is_alpha_b(b: u8) -> bool { is_upper_b(b) || is_lower_b(b) }
+fn is_alnum_b(b: u8) -> bool { is_alpha_b(b) || is_digit_b(b) }
+fn is_space_b(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+fn is_word_b(b: u8) -> bool { is_alnum_b(b) || b == 95u8 }
+fn is_token_char_b(b: u8) -> bool { is_alnum_b(b) || b == 95u8 || b == 45u8 } // [A-Za-z0-9_-]
+fn is_jwt_char_b(b: u8) -> bool { is_token_char_b(b) || b == 46u8 } // [A-Za-z0-9_.-]
+fn is_email_local_b(b: u8) -> bool { is_alnum_b(b) || b == 46u8 || b == 95u8 || b == 45u8 || b == 43u8 || b == 37u8 }
+fn is_email_domain_b(b: u8) -> bool { is_alnum_b(b) || b == 46u8 || b == 45u8 }
+
+fn push_candidate_mapped(
+    mut out: Vec<Candidate>,
+    norm: NormalizedMap,
+    orig_len: u64,
+    norm_lo: u64,
+    norm_hi: u64,
+    rule_id: str,
+    prefix: str,
+    category: iw.core.PiiCategory,
+    action: iw.core.EnforcementAction,
+    priority: u64,
+) {
+    if norm_hi <= norm_lo { return }
+    let (orig_lo, orig_hi) = norm.original_span(norm_lo, norm_hi, orig_len)
+    if orig_hi <= orig_lo { return }
+    out.push(Candidate {
+        start: orig_lo,
+        end: orig_hi,
+        rule_id: rule_id.clone(),
+        prefix: prefix.clone(),
+        category,
+        action,
+        priority,
+    })
+}
+
+fn compile_and_scan_regex(
+    mut out: Vec<Candidate>,
+    norm: NormalizedMap,
+    orig_len: u64,
+    pattern: str,
+    rule_id: str,
+    prefix: str,
+    category: iw.core.PiiCategory,
+    action: iw.core.EnforcementAction,
+    priority: u64,
+) {
+    let opts = regex.CompileOptions { unicode: true }
+    let m = try {
+        regex.Matcher.compile(pattern, opts)?
+    } catch {
+        regex.Refused { .. } => return,
+    }
+    let spans = regex.find_all(m, norm.text)
+    let count = spans.len()
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        let sp = spans[i]
+        push_candidate_mapped(mut out, norm, orig_len, sp.lo, sp.hi, rule_id, prefix, category, action, priority)
+        continue(i + 1)
+    }
+}
+
+/// Scans secrets and API keys on `strip_invisible_with_offsets` text (case preserved).
+fn scan_secrets(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+
+    // PEM private keys
+    loop (from: u64 = 0) {
+        if from >= n { break }
+        let start = match std.text.find_sub_in(s, from, n, "-----BEGIN ") {
+            .Some(p) => p,
+            .None => break,
+        }
+        let header_end = match std.text.find_sub_in(s, start + 11, n, "PRIVATE KEY-----") {
+            .Some(p) => p,
+            .None => { continue(start + 11) },
+        }
+        let end_marker = match std.text.find_sub_in(s, header_end + 16, n, "-----END ") {
+            .Some(p) => p,
+            .None => { continue(header_end + 16) },
+        }
+        let close = match std.text.find_sub_in(s, end_marker + 9, n, "PRIVATE KEY-----") {
+            .Some(p) => p + 16,
+            .None => { continue(end_marker + 9) },
+        }
+        push_candidate_mapped(mut out, norm, orig_len, start, close, "secret_pem_private_key", "SECRET", .HighConfidenceAi, .Redact, 100)
+        continue(close)
+    }
+
+    // Prefix-based API keys & tokens
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = bs[i]
+        let prev_word = i > 0 && is_word_b(bs[i - 1])
+
+        // Anthropic: sk-ant-...
+        if !prev_word && b == 115u8 && i + 18 <= n {
+            if bytes_match_str(bs, i, "sk-ant-") {
+                let end = scan_while_token(bs, i + 7, n)
+                if end - (i + 7) >= 12 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_anthropic_key", "SECRET", .HighConfidenceAi, .Redact, 99)
+                    continue(end)
+                }
+            }
+        }
+
+        // OpenAI: sk-... (incl. sk-proj-..., sk-svcacct-...)
+        if !prev_word && b == 115u8 && i + 19 <= n {
+            if bytes_match_str(bs, i, "sk-") {
+                let end = scan_while_token(bs, i + 3, n)
+                if end - (i + 3) >= 16 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_openai_key", "SECRET", .HighConfidenceAi, .Redact, 95)
+                    continue(end)
+                }
+            }
+        }
+
+        // AWS Access Key: AKIA[0-9A-Z]{16}
+        if !prev_word && b == 65u8 && i + 20 <= n {
+            if bytes_match_str(bs, i, "AKIA") {
+                let end = i + 20
+                let after_word = end < n && is_word_b(bs[end])
+                if !after_word && all_upper_alnum(bs, i + 4, end) {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_aws_key", "SECRET", .HighConfidenceAi, .Redact, 96)
+                    continue(end)
+                }
+            }
+        }
+
+        // GitHub tokens: ghp_..., github_pat_...
+        if !prev_word && b == 103u8 && i + 24 <= n {
+            if i + 24 <= n && bytes_match_str(bs, i, "ghp_") {
+                let end = scan_while_alnum(bs, i + 4, n)
+                if end - (i + 4) >= 20 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_github_token", "SECRET", .HighConfidenceAi, .Redact, 97)
+                    continue(end)
+                }
+            }
+            if i + 31 <= n && bytes_match_str(bs, i, "github_pat_") {
+                let end = scan_while_token(bs, i + 11, n)
+                if end - (i + 11) >= 20 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_github_pat", "SECRET", .HighConfidenceAi, .Redact, 97)
+                    continue(end)
+                }
+            }
+        }
+
+        // Google API key: AIza[0-9A-Za-z_-]{20,}
+        if !prev_word && b == 65u8 && i + 24 <= n {
+            if bytes_match_str(bs, i, "AIza") {
+                let end = scan_while_token(bs, i + 4, n)
+                if end - (i + 4) >= 20 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_google_api_key", "SECRET", .HighConfidenceAi, .Redact, 96)
+                    continue(end)
+                }
+            }
+        }
+
+        // Slack tokens: xox[baprs]-...
+        if !prev_word && b == 120u8 && i + 15 <= n {
+            if bytes_match_str(bs, i, "xox") && bs[i + 4] == 45u8 {
+                let k = bs[i + 3]
+                if k == 98u8 || k == 97u8 || k == 112u8 || k == 114u8 || k == 115u8 {
+                    let end = scan_while_token(bs, i + 5, n)
+                    if end - (i + 5) >= 10 {
+                        push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_slack_token", "SECRET", .HighConfidenceAi, .Redact, 96)
+                        continue(end)
+                    }
+                }
+            }
+        }
+
+        // IronWarden tokens: iw_local_..., iw_dev_..., iw_enroll_...
+        if !prev_word && b == 105u8 && i + 18 <= n {
+            if i + 9 <= n && bytes_match_str(bs, i, "iw_local_") {
+                let end = scan_while_token(bs, i + 9, n)
+                if end - (i + 9) >= 12 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_ironwarden_token", "SECRET", .HighConfidenceAi, .Redact, 98)
+                    continue(end)
+                }
+            }
+            if i + 7 <= n && bytes_match_str(bs, i, "iw_dev_") {
+                let end = scan_while_token(bs, i + 7, n)
+                if end - (i + 7) >= 12 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_ironwarden_token", "SECRET", .HighConfidenceAi, .Redact, 98)
+                    continue(end)
+                }
+            }
+            if i + 10 <= n && bytes_match_str(bs, i, "iw_enroll_") {
+                let end = scan_while_token(bs, i + 10, n)
+                if end - (i + 10) >= 12 {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_ironwarden_token", "SECRET", .HighConfidenceAi, .Redact, 98)
+                    continue(end)
+                }
+            }
+        }
+
+        // Bearer JWTs: eyJ... . eyJ... . ...
+        if !prev_word && b == 101u8 && i + 28 <= n {
+            if bytes_match_str(bs, i, "eyJ") {
+                let end = scan_jwt_end(bs, i, n)
+                if end > i {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "secret_jwt", "SECRET", .HighConfidenceAi, .Redact, 97)
+                    continue(end)
+                }
+            }
+        }
+
+        continue(i + 1)
+    }
+}
+
+fn bytes_match_str(bs: [u8], pos: u64, lit: str) -> bool {
+    let lbv = std.bytes.of_str(lit)
+    let lbs = lbv.view_of()
+    let llen = lbs.len
+    if pos + llen > bs.len { return false }
+    loop (k: u64 = 0) {
+        if k >= llen { return true }
+        if bs[pos + k] != lbs[k] { return false }
+        continue(k + 1)
+    }
+}
+
+fn scan_while_token(bs: [u8], from: u64, n: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= n || !is_token_char_b(bs[i]) { return i }
+        continue(i + 1)
+    }
+}
+
+fn scan_while_alnum(bs: [u8], from: u64, n: u64) -> u64 {
+    loop (i: u64 = from) {
+        if i >= n || !is_alnum_b(bs[i]) { return i }
+        continue(i + 1)
+    }
+}
+
+fn all_upper_alnum(bs: [u8], lo: u64, hi: u64) -> bool {
+    loop (i: u64 = lo) {
+        if i >= hi { return true }
+        let b = bs[i]
+        if !is_digit_b(b) && !is_upper_b(b) { return false }
+        continue(i + 1)
+    }
+}
+
+fn scan_jwt_end(bs: [u8], start: u64, n: u64) -> u64 {
+    let dot1 = loop (i: u64 = start) {
+        if i >= n { return 0 }
+        let b = bs[i]
+        if b == 46u8 { break i }
+        if !is_token_char_b(b) { return 0 }
+        continue(i + 1)
+    }
+    if dot1 - start < 11 { return 0 }
+    if dot1 + 4 > n { return 0 }
+    if bs[dot1 + 1] != 101u8 || bs[dot1 + 2] != 121u8 || bs[dot1 + 3] != 74u8 {
+        return 0
+    }
+    let dot2 = loop (i: u64 = dot1 + 1) {
+        if i >= n { return 0 }
+        let b = bs[i]
+        if b == 46u8 { break i }
+        if !is_token_char_b(b) { return 0 }
+        continue(i + 1)
+    }
+    if dot2 - (dot1 + 1) < 11 { return 0 }
+    let sig_end = scan_while_token(bs, dot2 + 1, n)
+    if sig_end - (dot2 + 1) < 8 { return 0 }
+    sig_end
+}
+
+fn scan_emails(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let bv = std.bytes.of_str(norm.text)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if bs[i] == 64u8 { // '@'
+            let lo = loop (j: u64 = i) {
+                if j == 0 { break 0 }
+                if !is_email_local_b(bs[j - 1]) { break j }
+                continue(j - 1)
+            }
+            let hi = loop (j: u64 = i + 1) {
+                if j >= n || !is_email_domain_b(bs[j]) { break j }
+                continue(j + 1)
+            }
+            // Trim trailing dots from domain
+            let dom_end = loop (j: u64 = hi) {
+                if j <= i + 1 || bs[j - 1] != 46u8 { break j }
+                continue(j - 1)
+            }
+            let local_len = i - lo
+            let dom_len = dom_end - (i + 1)
+            if local_len >= 1 && dom_len >= 4 && bs[lo] != 46u8 && bs[i + 1] != 46u8 {
+                let last_dot = loop (j: u64 = dom_end) {
+                    if j <= i + 1 { break 0 }
+                    if bs[j - 1] == 46u8 { break j - 1 }
+                    continue(j - 1)
+                }
+                if last_dot > i + 1 && dom_end - last_dot - 1 >= 2 {
+                    push_candidate_mapped(mut out, norm, orig_len, lo, dom_end, "contact_email", "EMAIL", .ContactInfo, .Redact, 92)
+                    continue(dom_end)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn scan_ipv4(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let bv = std.bytes.of_str(norm.text)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if !is_digit_b(bs[i]) { continue(i + 1) }
+        if i > 0 && (is_alnum_b(bs[i - 1]) || bs[i - 1] == 46u8) {
+            continue(i + 1)
+        }
+        let (ok, end) = parse_ipv4_at(bs, i, n)
+        if ok && (end == n || (!is_alnum_b(bs[end]) && bs[end] != 46u8)) {
+            push_candidate_mapped(mut out, norm, orig_len, i, end, "network_ipv4", "IP", .ContactInfo, .Redact, 72)
+            continue(end)
+        }
+        continue(i + 1)
+    }
+}
+
+fn parse_ipv4_at(bs: [u8], start: u64, n: u64) -> (bool, u64) {
+    loop (oct: u64 = 0, pos: u64 = start) {
+        if oct >= 4 { return (true, pos) }
+        if oct > 0 {
+            if pos >= n || bs[pos] != 46u8 { return (false, start) }
+            pos = pos + 1
+        }
+        let (ok, val, next_pos) = parse_uint_run(bs, pos, n, 3)
+        if !ok || val > 255 { return (false, start) }
+        continue(oct + 1, next_pos)
+    }
+}
+
+fn parse_uint_run(bs: [u8], start: u64, n: u64, max_digits: u64) -> (bool, u64, u64) {
+    loop (pos: u64 = start, count: u64 = 0, val: u64 = 0) {
+        if pos >= n || !is_digit_b(bs[pos]) || count >= max_digits {
+            if count == 0 { return (false, 0, start) }
+            return (true, val, pos)
+        }
+        let d = (bs[pos] - 48u8).to_u64()
+        continue(pos + 1, count + 1, val * 10 + d)
+    }
+}
+
+fn scan_iban_contiguous_end(bs: [u8], start: u64, n: u64) -> u64 {
+    loop (i: u64 = start) {
+        if i >= n || i - start > 30 { return i }
+        let b = bs[i]
+        if is_upper_b(b) || is_digit_b(b) {
+            continue(i + 1)
+        }
+        return i
+    }
+}
+
+fn scan_iban_grouped_end(bs: [u8], start: u64, n: u64) -> (u64, u64) {
+    // Starts after 4-char country+check prefix. Only allows a single space at 4-char group boundaries.
+    loop (i: u64 = start, alnum_count: u64 = 0, last_alnum_end: u64 = start, grp: u64 = 0) {
+        if i >= n || alnum_count > 30 {
+            return (last_alnum_end, alnum_count)
+        }
+        let b = bs[i]
+        if is_upper_b(b) || is_digit_b(b) {
+            continue(i + 1, alnum_count + 1, i + 1, grp + 1)
+        } else if b == 32u8 && grp == 4 {
+            if i + 1 < n && (is_upper_b(bs[i + 1]) || is_digit_b(bs[i + 1])) {
+                continue(i + 1, alnum_count, last_alnum_end, 0)
+            }
+            return (last_alnum_end, alnum_count)
+        } else {
+            return (last_alnum_end, alnum_count)
+        }
+    }
+}
+
+fn scan_ibans(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i + 15 > n { break }
+        if i > 0 && is_alnum_b(bs[i - 1]) { continue(i + 1) }
+        if is_upper_b(bs[i]) && is_upper_b(bs[i + 1]) && is_digit_b(bs[i + 2]) && is_digit_b(bs[i + 3]) {
+            // 1. Check contiguous (unspaced) IBAN first so trailing words like "SSN:" never pollute it.
+            let cend = scan_iban_contiguous_end(bs, i + 4, n)
+            let clen = cend - i
+            if clen >= 15 && clen <= 34 {
+                let ccand: view str = s[i..cend]
+                if is_valid_iban(ccand) {
+                    push_candidate_mapped(mut out, norm, orig_len, i, cend, "financial_iban", "IBAN", .FinancialData, .Redact, 94)
+                    continue(cend)
+                }
+            }
+            // 2. Fallback: grouped IBAN with spaces every 4 chars (e.g. "GR16 0110 1250 ...").
+            let gstart = if i + 4 < n && bs[i + 4] == 32u8 { i + 5 } else { i + 4 }
+            let (gend, galnum) = scan_iban_grouped_end(bs, gstart, n)
+            let gtotal = 4 + galnum
+            if gtotal >= 15 && gtotal <= 34 && gend > cend {
+                let gcand: view str = s[i..gend]
+                if is_valid_iban(gcand) {
+                    push_candidate_mapped(mut out, norm, orig_len, i, gend, "financial_iban", "IBAN", .FinancialData, .Redact, 94)
+                    continue(gend)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn scan_cards(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i + 13 > n { break }
+        if !is_digit_b(bs[i]) { continue(i + 1) }
+        if i > 0 && is_digit_b(bs[i - 1]) { continue(i + 1) }
+        let (end, digits_count) = scan_card_span(bs, i, n)
+        if digits_count >= 13 && digits_count <= 19 {
+            let after_digit = end < n && is_digit_b(bs[end])
+            if !after_digit {
+                let cand: view str = s[i..end]
+                if is_valid_luhn(cand) {
+                    push_candidate_mapped(mut out, norm, orig_len, i, end, "pci_card_pan", "CARD", .FinancialData, .Redact, 93)
+                    continue(end)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn scan_card_span(bs: [u8], start: u64, n: u64) -> (u64, u64) {
+    loop (i: u64 = start, digits: u64 = 0, last_digit_end: u64 = start, seps: u64 = 0) {
+        if i >= n || digits > 19 {
+            return (last_digit_end, digits)
+        }
+        let b = bs[i]
+        if is_digit_b(b) {
+            continue(i + 1, digits + 1, i + 1, 0)
+        } else if (b == 32u8 || b == 45u8) && seps == 0 && i + 1 < n && is_digit_b(bs[i + 1]) {
+            continue(i + 1, digits, last_digit_end, 1)
+        } else {
+            return (last_digit_end, digits)
+        }
+    }
+}
+
+fn scan_digit_ids(
+    mut out: Vec<Candidate>,
+    norm: NormalizedMap,
+    orig_len: u64,
+    mat: PresetMatrix,
+) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if !is_digit_b(bs[i]) { continue(i + 1) }
+        if i > 0 && is_alnum_b(bs[i - 1]) { continue(i + 1) }
+        let end = loop (j: u64 = i) {
+            if j >= n || !is_digit_b(bs[j]) { break j }
+            continue(j + 1)
+        }
+        if end < n && is_alnum_b(bs[end]) { continue(end) }
+        let dlen = end - i
+        if dlen == 11 && mat.greek_amka {
+            let cand: view str = s[i..end]
+            if is_valid_amka(cand) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "gr_amka", "AMKA", .IdentificationNumber, .Redact, 90)
+            }
+        } else if dlen == 10 && mat.npi {
+            let cand: view str = s[i..end]
+            if is_valid_npi(cand) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "hipaa_npi", "NPI", .IdentificationNumber, .Redact, 84)
+            }
+        } else if dlen == 9 && mat.greek_afm {
+            let cand: view str = s[i..end]
+            if is_valid_afm(cand) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "gr_afm", "AFM", .IdentificationNumber, .Redact, 89)
+            }
+        }
+        continue(end)
+    }
+}
+
+fn scan_ssns(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i + 11 > n { break }
+        if i > 0 && is_alnum_b(bs[i - 1]) { continue(i + 1) }
+        if !is_digit_b(bs[i]) || !is_digit_b(bs[i + 10]) { continue(i + 1) }
+        let sep = bs[i + 3]
+        if (sep != 45u8 && sep != 32u8) || bs[i + 6] != sep { continue(i + 1) }
+        if !is_digit_b(bs[i + 1]) || !is_digit_b(bs[i + 2])
+            || !is_digit_b(bs[i + 4]) || !is_digit_b(bs[i + 5])
+            || !is_digit_b(bs[i + 7]) || !is_digit_b(bs[i + 8]) || !is_digit_b(bs[i + 9])
+        {
+            continue(i + 1)
+        }
+        let end = i + 11
+        if end < n && is_alnum_b(bs[end]) { continue(i + 1) }
+        let cand: view str = s[i..end]
+        if is_valid_ssn(cand) {
+            push_candidate_mapped(mut out, norm, orig_len, i, end, "us_ssn", "SSN", .IdentificationNumber, .Redact, 91)
+            continue(end)
+        }
+        continue(i + 1)
+    }
+}
+
+fn scan_dea(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i + 9 > n { break }
+        if i > 0 && is_alnum_b(bs[i - 1]) { continue(i + 1) }
+        let end = i + 9
+        if end < n && is_alnum_b(bs[end]) { continue(i + 1) }
+        if is_upper_b(bs[i]) && is_upper_b(bs[i + 1])
+            && is_digit_b(bs[i + 2]) && is_digit_b(bs[i + 3]) && is_digit_b(bs[i + 4])
+            && is_digit_b(bs[i + 5]) && is_digit_b(bs[i + 6]) && is_digit_b(bs[i + 7]) && is_digit_b(bs[i + 8])
+        {
+            let cand: view str = s[i..end]
+            if is_valid_dea(cand) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "hipaa_dea", "DEA", .IdentificationNumber, .Redact, 86)
+                continue(end)
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn scan_mrn(mut out: Vec<Candidate>, norm_lower: NormalizedMap, orig_len: u64) {
+    let s = norm_lower.text
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (from: u64 = 0) {
+        if from + 9 > n { break }
+        let pos = match std.text.find_sub_in(s, from, n, "mrn") {
+            .Some(p) => p,
+            .None => break,
+        }
+        if pos > 0 && is_alnum_b(bs[pos - 1]) { continue(pos + 3) }
+        let sep_end = loop (j: u64 = pos + 3) {
+            if j >= n { break j }
+            let c = bs[j]
+            if c == 58u8 || c == 35u8 || c == 32u8 || c == 9u8 {
+                continue(j + 1)
+            }
+            break j
+        }
+        if sep_end == pos + 3 { continue(pos + 3) }
+        let num_end = loop (j: u64 = sep_end) {
+            if j >= n || !is_digit_b(bs[j]) { break j }
+            continue(j + 1)
+        }
+        let num_len = num_end - sep_end
+        if num_len >= 6 && num_len <= 10 && (num_end == n || !is_alnum_b(bs[num_end])) {
+            push_candidate_mapped(mut out, norm_lower, orig_len, pos, num_end, "hipaa_mrn", "MRN", .IdentificationNumber, .Redact, 91)
+            continue(num_end)
+        }
+        continue(pos + 3)
+    }
+}
+
+fn scan_pci_cvv_expiry(mut out: Vec<Candidate>, norm_lower: NormalizedMap, orig_len: u64) {
+    compile_and_scan_regex(
+        mut out,
+        norm_lower,
+        orig_len,
+        "(?:cvv|cvc|cid|security code)[: =#]+[0-9]{3,4}",
+        "pci_cvv",
+        "CVV",
+        .FinancialData,
+        .Redact,
+        88,
+    )
+    compile_and_scan_regex(
+        mut out,
+        norm_lower,
+        orig_len,
+        "(?:exp|expiry|expires|expiration)[: =#]+(?:0[1-9]|1[0-2])[/-](?:20[0-9]{2}|[0-9]{2})",
+        "pci_expiry",
+        "EXPIRY",
+        .FinancialData,
+        .Redact,
+        87,
+    )
+}
+
+fn scan_phones(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let bv = std.bytes.of_str(norm.text)
+    let bs = bv.view_of()
+    let n = bs.len
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = bs[i]
+
+        // International phone starting with '+'
+        if b == 43u8 && i + 1 < n && is_digit_b(bs[i + 1]) {
+            if i > 0 && is_alnum_b(bs[i - 1]) { continue(i + 1) }
+            let (end, digits) = scan_phone_span(bs, i + 1, n)
+            if digits >= 9 && digits <= 15 && (end == n || !is_digit_b(bs[end])) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "contact_phone_intl", "PHONE", .ContactInfo, .Redact, 88)
+                continue(end)
+            }
+        }
+
+        // Greek mobile phone without +30: 69XXXXXXXX (10 digits, optional spaces/hyphens)
+        if b == 54u8 && i + 10 <= n && bs[i + 1] == 57u8 {
+            if i > 0 && (is_alnum_b(bs[i - 1]) || bs[i - 1] == 43u8) { continue(i + 1) }
+            let (end, digits) = scan_phone_span(bs, i, n)
+            if digits == 10 && (end == n || !is_alnum_b(bs[end])) {
+                push_candidate_mapped(mut out, norm, orig_len, i, end, "contact_phone_gr", "PHONE", .ContactInfo, .Redact, 87)
+                continue(end)
+            }
+        }
+
+        continue(i + 1)
+    }
+}
+
+fn scan_phone_span(bs: [u8], start: u64, n: u64) -> (u64, u64) {
+    loop (i: u64 = start, digits: u64 = 0, last_digit_end: u64 = start, sep_streak: u64 = 0) {
+        if i >= n || digits > 15 { return (last_digit_end, digits) }
+        let b = bs[i]
+        if is_digit_b(b) {
+            continue(i + 1, digits + 1, i + 1, 0)
+        } else if (b == 32u8 || b == 45u8 || b == 46u8 || b == 40u8 || b == 41u8) && sep_streak < 2 {
+            continue(i + 1, digits, last_digit_end, sep_streak + 1)
+        } else {
+            return (last_digit_end, digits)
+        }
+    }
+}
+
+fn is_name_stopword(w: view str) -> bool {
+    match w {
+        // English clause boundaries & non-name stopwords
+        "and" | "or" | "but" | "who" | "that" | "which" | "where" | "when" | "while"
+        | "from" | "in" | "at" | "on" | "to" | "for" | "with" | "without" | "by" | "of" | "as"
+        | "live" | "living" | "lives" | "work" | "working" | "works" | "born" | "calling"
+        | "writing" | "asking" | "looking" | "trying" | "going" | "sending" | "email" | "phone"
+        | "number" | "afm" | "amka" | "iban" | "ssn" | "mrn" | "npi" | "dea" | "card"
+        | "not" | "no" | "never" | "none" | "null" | "unknown" | "important" | "confidential"
+        | "redacted" | "anonymous" | "hidden" | "private" | "secret" | "relevant" | "needed"
+        | "required" | "available" | "here" | "there" | "happy" | "glad" | "sorry" | "sure"
+        | "fine" | "good" | "great" | "ready" | "online" | "offline" | "busy" | "free"
+        | "a" | "an" | "the" | "my" | "your" | "his" | "her" | "our" | "their" | "this" | "these"
+        | "i" | "we" | "you" | "he" | "she" | "it" | "they" | "is" | "am" | "are" | "was" | "were"
+        | "have" | "has" | "had" | "will" | "would" | "can" | "could" | "should" | "just" | "very"
+        | "really" | "so" | "too" | "still" | "already" | "also" | "only" | "new" | "old"
+        | "someone" | "anyone" | "everyone" | "nobody" | "nothing" | "something" | "everything"
+        | "admin" | "user" | "test" | "testing" | "guest" | "customer" | "client" | "patient"
+        | "doctor" | "dr" | "mr" | "mrs" | "ms" | "sir" | "madam" | "interested" | "curious"
+        | "using" | "running" | "based" | "located" | "reaching" | "contacting" | "following"
+        // Greek canonical (lowercased, tonos-stripped, final sigma -> σ) clause & stop words
+        | "και" | "αλλα" | "που" | "απο" | "μενω" | "εργαζομαι" | "ζω" | "στο" | "στη" | "στον"
+        | "στις" | "στους" | "με" | "ειμαι" | "εχω" | "το" | "τα" | "ο" | "η" | "οι" | "δεν"
+        | "μην" | "οχι" | "εδω" | "εκει" | "καλα" | "ετοιμος" | "ετοιμη" | "σιγουρος" | "σιγουρη"
+        | "ευχαριστω" | "παρακαλω" | "ανωνυμος" | "ανωνυμη" | "αγνωστος" | "αγνωστη"
+        | "σημαντικο" | "απορρητο" | "τηλεφωνο" | "αφμ" | "αμκα" | "εμαιλ" | "για" | "πως"
+        | "οτι" | "να" | "θα" | "μου" | "σου" | "του" | "της" | "μας" | "σας" | "τους" => true,
+        _ => false,
+    }
+}
+
+fn is_clause_break_word(w: view str) -> bool {
+    is_name_stopword(w)
+}
+
+fn is_leading_name_stopword(w: view str) -> bool {
+    is_name_stopword(w)
+}
+
+fn is_scalar_word_boundary(s: str, pos: u64) -> bool {
+    if pos == 0 || pos >= s.len() { return true }
+    let prev_start = std.text.char_start_before(s, pos)
+    let prev = std.text.decode_char(s, prev_start)
+    !is_letter_scalar(prev.c)
+}
+
+fn read_name_token(s: str, pos: u64, n: u64) -> (bool, u64, u64, u64) {
+    // Skips horizontal spaces; returns (ok, tok_start, tok_end, char_count)
+    let start = loop (i: u64 = pos) {
+        if i >= n { return (false, pos, pos, 0) }
+        let d = std.text.decode_char(s, i)
+        if d.c == 32u32 || d.c == 9u32 {
+            continue(i + d.len)
+        }
+        break i
+    }
+    let (end, chars) = loop (i: u64 = start, count: u64 = 0) {
+        if i >= n { break (i, count) }
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if is_letter_scalar(cp) {
+            continue(i + d.len, count + 1)
+        }
+        if (cp == 45u32 || cp == 39u32) && count > 0 {
+            let next_i = i + d.len
+            if next_i < n {
+                let d2 = std.text.decode_char(s, next_i)
+                if is_letter_scalar(d2.c) {
+                    continue(next_i, count)
+                }
+            }
+        }
+        break (i, count)
+    }
+    if chars == 0 {
+        return (false, start, start, 0)
+    }
+    // Allow optional trailing period on single-letter middle initials (e.g. "j.")
+    let final_end = if chars == 1 && end < n {
+        let d = std.text.decode_char(s, end)
+        if d.c == 46u32 { end + d.len } else { end }
+    } else {
+        end
+    }
+    (true, start, final_end, chars)
+}
+
+/// Scans English and Greek self-introduction person names (lowercase and Title-Case),
+/// supporting single-letter middle initials (with or without `.`), preserving trailing
+/// clauses, and filtering stopword false positives.
+fn scan_contextual_names(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64) {
+    let s = norm.text
+    let n = s.len()
+    let intros: Vec<str> = [
+        "my full name is",
+        "my real name is",
+        "my first name is",
+        "my last name is",
+        "my name is",
+        "patient name:",
+        "client name:",
+        "full name:",
+        "call me",
+        "i am",
+        "i'm",
+        // Canonical Greek intros (tonos-stripped, lowercase, final sigma -> σ)
+        "το ονομα μου ειναι",
+        "ονοματεπωνυμο:",
+        "ονομαζομαι",
+        "με λενε",
+    ]
+    let icount = intros.len()
+    loop (idx: u64 = 0) {
+        if idx >= icount { break }
+        let intro = intros[idx]
+        let ilen = intro.len()
+        loop (from: u64 = 0) {
+            if from + ilen >= n { break }
+            let pos = match std.text.find_sub_in(s, from, n, intro) {
+                .Some(p) => p,
+                .None => break,
+            }
+            if !is_scalar_word_boundary(s, pos) {
+                continue(pos + ilen)
+            }
+            let after_intro = pos + ilen
+            if after_intro >= n { break }
+            let d_after = std.text.decode_char(s, after_intro)
+            if d_after.c != 32u32 && d_after.c != 9u32 {
+                continue(after_intro)
+            }
+            // Collect up to 4 name tokens after the intro phrase
+            let (ok1, t1_lo, t1_hi, t1_chars) = read_name_token(s, after_intro, n)
+            if !ok1 || t1_chars < 2 {
+                continue(after_intro)
+            }
+            let w1: view str = s[t1_lo..t1_hi]
+            if is_leading_name_stopword(w1) {
+                continue(t1_hi)
+            }
+            let span_end = t1_hi
+            let token_count: u64 = 1
+            let scan_pos = t1_hi
+            loop (step: u64 = 1) {
+                if step >= 4 || scan_pos >= n { break }
+                // Stop on punctuation/newline before next token
+                let d_sep = std.text.decode_char(s, scan_pos)
+                if d_sep.c != 32u32 && d_sep.c != 9u32 { break }
+                let (ok_n, tn_lo, tn_hi, tn_chars) = read_name_token(s, scan_pos, n)
+                if !ok_n { break }
+                if tn_chars == 1 {
+                    // Single-letter middle initial (e.g. "j" or "j.") only valid if followed by another non-stopword name token
+                    let next_sep: u32 = if tn_hi < n { std.text.decode_char(s, tn_hi).c } else { 0u32 }
+                    if next_sep != 32u32 && next_sep != 9u32 { break }
+                    let (ok_last, tl_lo, tl_hi, tl_chars) = read_name_token(s, tn_hi, n)
+                    if !ok_last || tl_chars < 2 { break }
+                    let wl: view str = s[tl_lo..tl_hi]
+                    if is_clause_break_word(wl) { break }
+                    span_end = tl_hi
+                    scan_pos = tl_hi
+                    token_count = token_count + 2
+                    continue(step + 2)
+                }
+                let wn: view str = s[tn_lo..tn_hi]
+                if is_clause_break_word(wn) { break }
+                span_end = tn_hi
+                scan_pos = tn_hi
+                token_count = token_count + 1
+                continue(step + 1)
+            }
+            // Trim single trailing punctuation if somehow captured; require either >= 2 tokens or explicit intro with >= 3-char word
+            let is_strong_intro = intro == "my name is"
+                || intro == "my full name is"
+                || intro == "my real name is"
+                || intro == "call me"
+                || intro == "full name:"
+                || intro == "patient name:"
+                || intro == "client name:"
+                || intro == "το ονομα μου ειναι"
+                || intro == "ονομαζομαι"
+                || intro == "με λενε"
+                || intro == "ονοματεπωνυμο:"
+            if token_count >= 2 || (is_strong_intro && t1_chars >= 2) {
+                push_candidate_mapped(mut out, norm, orig_len, t1_lo, span_end, "ctx_person_name", "NAME", .IndividualName, .Redact, 85)
+                continue(span_end)
+            }
+            continue(t1_hi)
+        }
+        continue(idx + 1)
+    }
+}
+
+fn scan_custom_rules(mut out: Vec<Candidate>, norm: NormalizedMap, orig_len: u64, rules: Vec<CustomRule>) {
+    let n = rules.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let r = rules[i]
+        let rt = std.text.ascii_lower_str(r.rule_type)
+        if rt == "regex" || rt == "" {
+            compile_and_scan_regex(
+                mut out,
+                norm,
+                orig_len,
+                r.pattern,
+                r.id,
+                r.placeholder_prefix,
+                r.category,
+                r.action,
+                96,
+            )
+        }
+        continue(i + 1)
+    }
+}
+
+fn candidate_before(a: Candidate, b: Candidate) -> bool {
+    if a.start != b.start { return a.start < b.start }
+    if a.priority != b.priority { return a.priority > b.priority }
+    let alen = a.end - a.start
+    let blen = b.end - b.start
+    alen > blen
+}
+
+fn clone_candidate(c: Candidate) -> Candidate {
+    Candidate {
+        start: c.start,
+        end: c.end,
+        rule_id: c.rule_id.clone(),
+        prefix: c.prefix.clone(),
+        category: c.category,
+        action: c.action,
+        priority: c.priority,
+    }
+}
+
+fn sort_candidates_copy(items: Vec<Candidate>) -> Vec<Candidate> {
+    let n = items.len()
+    let out = Vec.new<Candidate>()
+    let used = Vec.new<bool>()
+    loop (k: u64 = 0) {
+        if k >= n { break }
+        used.push(false)
+        continue(k + 1)
+    }
+    loop (step: u64 = 0) {
+        if step >= n { break }
+        let best_idx: u64 = n
+        loop (i: u64 = 0) {
+            if i >= n { break }
+            if !used[i] {
+                if best_idx == n || candidate_before(items[i], items[best_idx]) {
+                    best_idx = i
+                }
+            }
+            continue(i + 1)
+        }
+        if best_idx == n { break }
+        used[best_idx] = true
+        out.push(clone_candidate(items[best_idx]))
+        continue(step + 1)
+    }
+    out
+}
+
+fn resolve_overlaps(items: Vec<Candidate>) -> Vec<Candidate> {
+    let sorted = sort_candidates_copy(items)
+    let resolved = Vec.new<Candidate>()
+    let n = sorted.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let cur = clone_candidate(sorted[i])
+        let rlen = resolved.len()
+        if rlen == 0 {
+            resolved.push(cur)
+        } else {
+            let prev = resolved[rlen - 1]
+            if cur.start >= prev.end {
+                resolved.push(cur)
+            } else {
+                // Overlap: higher priority wins; on tie, strictly longer span wins.
+                let cur_len = cur.end - cur.start
+                let prev_len = prev.end - prev.start
+                if cur.priority > prev.priority || (cur.priority == prev.priority && cur_len > prev_len) {
+                    resolved.truncate(rlen - 1)
+                    resolved.push(cur)
+                }
+            }
+        }
+        continue(i + 1)
+    }
+    resolved
+}
+
+/// Scans `prompt` with the given preset, custom rules, injection toggle, and mutable session vault.
+pub fn scan_text_with_options(
+    prompt: str,
+    preset: iw.core.PresetId,
+    extra_rules: Vec<CustomRule>,
+    check_injection: bool,
+    mut vault: iw.core.TokenVault,
+) -> iw.core.ScrubbingReport {
+    let orig_len = prompt.len()
+    let mat = preset_matrix(preset)
+
+    let injection_blocked = if check_injection {
+        has_prompt_injection(prompt)
+    } else {
+        false
+    }
+
+    let raw_norm = strip_invisible_with_offsets(prompt)
+    let fold_norm = normalize_with_offsets(prompt)
+    let cands = Vec.new<Candidate>()
+
+    if mat.custom_rules && extra_rules.len() > 0 {
+        scan_custom_rules(mut cands, raw_norm, orig_len, extra_rules)
+    }
+    if mat.secrets {
+        scan_secrets(mut cands, raw_norm, orig_len)
+    }
+    if mat.email {
+        scan_emails(mut cands, raw_norm, orig_len)
+    }
+    if mat.iban {
+        scan_ibans(mut cands, raw_norm, orig_len)
+    }
+    if mat.cards {
+        scan_cards(mut cands, raw_norm, orig_len)
+    }
+    if mat.cvv_expiry {
+        scan_pci_cvv_expiry(mut cands, fold_norm, orig_len)
+    }
+    if mat.ssn {
+        scan_ssns(mut cands, raw_norm, orig_len)
+    }
+    if mat.mrn {
+        scan_mrn(mut cands, fold_norm, orig_len)
+    }
+    if mat.dea {
+        scan_dea(mut cands, raw_norm, orig_len)
+    }
+    if mat.greek_amka || mat.greek_afm || mat.npi {
+        scan_digit_ids(mut cands, raw_norm, orig_len, mat)
+    }
+    if mat.phone {
+        scan_phones(mut cands, raw_norm, orig_len)
+    }
+    if mat.ipv4 {
+        scan_ipv4(mut cands, raw_norm, orig_len)
+    }
+    if mat.names {
+        scan_contextual_names(mut cands, fold_norm, orig_len)
+    }
+
+    let chosen = resolve_overlaps(cands)
+    let out = std.text.Builder.new()
+    let redactions = Vec.new<iw.core.Redaction>()
+    let is_blocked = injection_blocked
+    let cursor: u64 = 0
+    let count = chosen.len()
+
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        let c = chosen[i]
+        if c.start < cursor || c.end > orig_len || c.end <= c.start {
+            continue(i + 1)
+        }
+        if !prompt.is_char_boundary(c.start) || !prompt.is_char_boundary(c.end) {
+            continue(i + 1)
+        }
+        out.push_str_range(prompt, cursor, c.start - cursor)
+        let matched = prompt[c.start..c.end].clone()
+        if c.action == .Block {
+            is_blocked = true
+        }
+        let placeholder = if c.action == .AuditOnly {
+            matched.clone()
+        } else {
+            vault.register_or_get(matched, c.prefix)
+        }
+        out.push_str(placeholder)
+        redactions.push(iw.core.Redaction {
+            rule_id: c.rule_id.clone(),
+            action: c.action,
+            offset: c.start,
+            length: c.end - c.start,
+            placeholder,
+            category: c.category,
+        })
+        cursor = c.end
+        continue(i + 1)
+    }
+    if cursor < orig_len {
+        out.push_str_range(prompt, cursor, orig_len - cursor)
+    }
+
+    if injection_blocked {
+        match detect_prompt_injection(prompt) {
+            .Some(hit) => {
+                redactions.push(iw.core.Redaction {
+                    rule_id: hit.rule_id,
+                    action: .Block,
+                    offset: hit.offset,
+                    length: hit.length,
+                    placeholder: "[BLOCKED]",
+                    category: .HighConfidenceAi,
+                })
+            },
+            .None => {},
+        }
+    }
+
+    iw.core.ScrubbingReport {
+        sanitized_text: out.finish(),
+        is_blocked,
+        redactions,
+        token_map: vault.to_map(),
+        execution_time_ms: 0,
+        potential_misses: Vec.new<iw.core.PotentialMiss>(),
+    }
+}
+
+/// Pure convenience helper for scanning text with a single compliance preset and fresh vault.
+pub fn scan_text_with_preset(text: str, preset: iw.core.PresetId) -> iw.core.ScrubbingReport {
+    let vault = iw.core.TokenVault.new()
+    scan_text_with_options(text, preset, Vec.new<CustomRule>(), true, mut vault)
+}
+
+/// Restores all placeholder tokens in `text` back to their original PII values from `tokens`.
+pub fn restore_prompt(text: str, tokens: Map<str, str>) -> str {
+    let result = text.clone()
+    tokens.for_each { token, raw =>
+        if token.len() > 0 {
+            result = std.text.replace(result, token, raw)
+        }
+    }
+    result
+}

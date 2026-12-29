@@ -1,0 +1,239 @@
+namespace iw.core
+
+// Security note: Blood v0.0.26's bundled `std.crypto` is pre-alpha and unaudited
+// per upstream Blood guidance. Do not treat this module as production-certified
+// cryptography.
+
+/// Domain-separation salt for AES-256-GCM audit/query encryption keys.
+pub const KDF_SALT_ENCRYPTION: str = "ironwarden-audit-encryption-v1"
+
+/// Domain-separation salt for HMAC-SHA256 audit chain integrity keys.
+pub const KDF_SALT_INTEGRITY: str = "ironwarden-audit-integrity-v1"
+
+/// Domain-separation salt for the audit ledger genesis chain link.
+pub const KDF_SALT_GENESIS: str = "ironwarden-audit-genesis-v1"
+
+/// Username tombstone written during GDPR cryptographic shredding.
+pub const GDPR_TOMBSTONE: str = "[GDPR_PURGED]"
+
+/// AES-256-GCM nonce length in bytes (96-bit).
+pub const NONCE_LEN: u64 = 12
+
+/// Derived key length in bytes (256-bit).
+pub const KEY_LEN: u64 = 32
+
+/// AES-256-GCM authentication tag length in bytes (128-bit).
+pub const TAG_LEN: u64 = 16
+
+/// Ephemeral device secrets generated on startup.
+@derive(Eq, Show)
+pub struct DeviceSecrets {
+    pub pepper: Vec<u8>,
+    pub bearer_token: str,
+}
+
+fn copy_fixed_32(arr: [u8; 32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_bytes(arr)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Encodes arbitrary bytes as lowercase hexadecimal text.
+pub fn hex_encode(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+/// Decodes hexadecimal text into bytes, failing with `ShieldError.CryptoError` on invalid input.
+pub fn hex_decode(hex: str) -> Vec<u8> fails { ShieldError } {
+    try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { .. } => fail ShieldError.CryptoError("invalid hex encoding"),
+    }
+}
+
+/// Computes the 32-byte SHA-256 digest of `data`.
+pub fn sha256_bytes(data: [u8]) -> Vec<u8> {
+    copy_fixed_32(std.crypto.sha256(data))
+}
+
+/// Computes the 64-character lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+/// Computes the 32-byte HMAC-SHA256 tag of `data` under `key`.
+pub fn hmac_sha256_bytes(key: [u8], data: [u8]) -> Vec<u8> {
+    copy_fixed_32(std.crypto.hmac_sha256(key, data))
+}
+
+/// Verifies a 32-byte HMAC-SHA256 tag in constant time.
+pub fn hmac_sha256_verify(key: [u8], data: [u8], tag: [u8]) -> bool {
+    std.crypto.hmac_sha256_verify(key, data, tag)
+}
+
+/// Generates a fresh 32-byte device pepper and an `iw_local_<64hex>` bearer token.
+pub fn generate_device_secrets() -> DeviceSecrets needs { std.sys.Random } fails { ShieldError } {
+    let pepper = try {
+        std.sys.Random.bytes(KEY_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail ShieldError.CryptoError("failed to read OS entropy for pepper"),
+    }
+    let tok_bytes = try {
+        std.sys.Random.bytes(KEY_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail ShieldError.CryptoError("failed to read OS entropy for bearer token"),
+    }
+    let hex_tok = std.enc.hex_str(tok_bytes)
+    DeviceSecrets {
+        pepper,
+        bearer_token: "iw_local_${hex_tok}",
+    }
+}
+
+/// Compares a candidate bearer token against the expected token using constant-time equality.
+///
+/// Both strings are first hashed with SHA-256 so `std.crypto.ct_eq_fixed` operates on
+/// fixed 32-byte buffers, avoiding length-dependent cache-line timing leaks.
+pub fn verify_bearer_constant_time(candidate: str, expected: str) -> bool {
+    if expected.is_empty() {
+        return false
+    }
+    let cand_bytes = str_to_bytes(candidate)
+    let exp_bytes = str_to_bytes(expected)
+    let cand_hash = std.crypto.sha256(cand_bytes)
+    let exp_hash = std.crypto.sha256(exp_bytes)
+    std.crypto.ct_eq_fixed(cand_hash, exp_hash)
+}
+
+/// Derives a 32-byte subkey from `pepper` and domain-separation `info` via HKDF-SHA256.
+pub fn hkdf_sha256_32(pepper: [u8], info: [u8]) -> Vec<u8> fails { ShieldError } {
+    let prk = std.crypto.hkdf_sha256_extract(info, pepper)
+    try {
+        std.crypto.hkdf_sha256_expand(prk, info, KEY_LEN)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => fail ShieldError.CryptoError("HKDF-SHA256 expand failed"),
+    }
+}
+
+/// Computes the 32-byte genesis link hash for a new audit ledger chain.
+pub fn genesis_hash(pepper: [u8]) -> Vec<u8> fails { ShieldError } {
+    let info = str_to_bytes(KDF_SALT_GENESIS)
+    hkdf_sha256_32(pepper, info)?
+}
+
+/// Encrypts `plaintext` with caller-supplied 12-byte `nonce` and `aad`, returning
+/// `nonce (12B) || ciphertext || tag (16B)`.
+pub fn seal_aad_with_nonce(
+    plaintext: [u8],
+    aad: [u8],
+    pepper: [u8],
+    salt_info: [u8],
+    nonce: [u8],
+) -> Vec<u8> fails { ShieldError } {
+    if nonce.len != NONCE_LEN {
+        fail ShieldError.CryptoError("AES-256-GCM nonce must be exactly 12 bytes")
+    }
+    let key = hkdf_sha256_32(pepper, salt_info)?
+    let out = std.bytes.Bytes.with_capacity(NONCE_LEN + plaintext.len + TAG_LEN)
+    out.push_bytes(nonce)
+    try {
+        std.crypto.aes_gcm_seal(key, nonce, aad, plaintext, mut out)?
+    } catch {
+        _ => fail ShieldError.CryptoError("AES-256-GCM seal failed"),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encrypts `plaintext` with a fresh 12-byte CSPRNG nonce and `aad`, returning
+/// `nonce (12B) || ciphertext || tag (16B)`.
+pub fn seal_aad(
+    plaintext: [u8],
+    aad: [u8],
+    pepper: [u8],
+    salt_info: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { ShieldError } {
+    let nonce = try {
+        std.sys.Random.bytes(NONCE_LEN)?
+    } catch {
+        std.os.Errno { .. } => fail ShieldError.CryptoError("failed to read OS entropy for nonce"),
+    }
+    seal_aad_with_nonce(plaintext, aad, pepper, salt_info, nonce)?
+}
+
+/// Decrypts and authenticates `nonce (12B) || ciphertext || tag (16B)` produced by `seal_aad`.
+pub fn unseal_aad(
+    blob: [u8],
+    aad: [u8],
+    pepper: [u8],
+    salt_info: [u8],
+) -> Vec<u8> fails { ShieldError } {
+    if blob.len < NONCE_LEN + TAG_LEN {
+        fail ShieldError.CryptoError("sealed blob truncated")
+    }
+    let nonce = blob[0..NONCE_LEN]
+    let sealed = blob[NONCE_LEN..blob.len]
+    let key = hkdf_sha256_32(pepper, salt_info)?
+    let out = std.bytes.Bytes.with_capacity(sealed.len - TAG_LEN)
+    try {
+        std.crypto.aes_gcm_open(key, nonce, aad, sealed, mut out)?
+    } catch {
+        std.crypto.AeadError.BadTag => fail ShieldError.CryptoError("AES-256-GCM authentication tag mismatch"),
+        _ => fail ShieldError.CryptoError("AES-256-GCM open failed"),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Tandem Grounding: seals a raw query bound to `username` as AAD.
+pub fn seal_query(query: str, username: str, pepper: [u8]) -> Vec<u8> needs { std.sys.Random } fails { ShieldError } {
+    let pt = str_to_bytes(query)
+    let aad = str_to_bytes(username)
+    let salt = str_to_bytes(KDF_SALT_ENCRYPTION)
+    seal_aad(pt, aad, pepper, salt)?
+}
+
+/// Tandem Grounding: unseals a blob produced by `seal_query`, verifying `username` AAD.
+pub fn unseal_query(blob: [u8], username: str, pepper: [u8]) -> str fails { ShieldError } {
+    let aad = str_to_bytes(username)
+    let salt = str_to_bytes(KDF_SALT_ENCRYPTION)
+    let plain = unseal_aad(blob, aad, pepper, salt)?
+    try {
+        std.text.from_utf8(plain)?
+    } catch {
+        std.Malformed { .. } => fail ShieldError.CryptoError("unsealed query is not valid UTF-8"),
+    }
+}
+
+/// Computes the chained HMAC-SHA256 integrity hash for an audit ledger row.
+///
+/// Fields are separated unambiguously with `0x00` delimiters after the fixed-width `prev_hash`.
+pub fn compute_row_hmac(
+    hmac_key: [u8],
+    prev_hash: [u8],
+    ts: str,
+    username: str,
+    is_blocked: bool,
+    redactions_json: str,
+    payload_hash_hex: str,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(prev_hash)
+    buf.push_str(ts)
+    buf.push_byte(0u8)
+    buf.push_str(username)
+    buf.push_byte(0u8)
+    if is_blocked {
+        buf.push_byte(1u8)
+    } else {
+        buf.push_byte(0u8)
+    }
+    buf.push_str(redactions_json)
+    buf.push_byte(0u8)
+    buf.push_str(payload_hash_hex)
+    let msg = std.bytes.Bytes.into_vec(move buf)
+    hmac_sha256_bytes(hmac_key, msg)
+}

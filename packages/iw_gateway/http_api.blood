@@ -1,0 +1,514 @@
+namespace iw.gateway
+
+/// Immutable configuration for the IronWarden HTTP gateway.
+@derive(Show)
+pub struct GatewayConfig {
+    pub version: str = GATEWAY_VERSION,
+    pub bearer_token: str = "",
+    pub pac_port: u64 = 8081,
+    pub upstream_url: str = "https://api.openai.com/v1/chat/completions",
+    pub upstream_api_key: str = "",
+    pub default_username: str = "local",
+}
+
+/// Mutable runtime state & counters for the IronWarden HTTP gateway.
+@derive(Show)
+pub struct GatewayState {
+    pub requests_total: u64 = 0,
+    pub redactions_total: u64 = 0,
+    pub blocked_total: u64 = 0,
+    pub audit_errors_total: u64 = 0,
+    pub custom_hosts: Vec<str> = [],
+    pub blocked_hosts: Vec<str> = [],
+    pub policy_locked: bool = false,
+    pub locked_preset: Option<iw.core.PresetId> = .None,
+    pub policy_version: u64 = 0,
+    pub extra_rules_count: u64 = 0,
+}
+
+/// Constructs a clean initial `GatewayState`.
+pub fn GatewayState.new() -> GatewayState {
+    GatewayState {
+        requests_total: 0,
+        redactions_total: 0,
+        blocked_total: 0,
+        audit_errors_total: 0,
+        custom_hosts: Vec.new<str>(),
+        blocked_hosts: Vec.new<str>(),
+        policy_locked: false,
+        locked_preset: .None,
+        policy_version: 0,
+        extra_rules_count: 0,
+    }
+}
+
+/// Transport-neutral HTTP request passed into `handle_gateway_request`.
+@derive(Eq, Show)
+pub struct GatewayRequest {
+    pub method: str,
+    pub path: str,
+    pub host: str = "",
+    pub authorization: str = "",
+    pub body: str = "",
+}
+
+/// Transport-neutral HTTP response returned by `handle_gateway_request`.
+@derive(Eq, Show)
+pub struct GatewayResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: str,
+}
+
+// Request/response wire structs derived with std.Json.
+@derive(std.Json, Eq, Show)
+struct HealthResponse {
+    pub status: str,
+    pub version: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct ErrorResponse {
+    pub error: str,
+    pub code: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct ScrubRequestBody {
+    pub text: str,
+    pub check_injection: bool = true,
+}
+
+@derive(std.Json, Eq, Show)
+struct RestoreRequestBody {
+    pub text: str,
+    pub token_map: Map<str, str>,
+}
+
+@derive(std.Json, Eq, Show)
+struct RestoreResponseBody {
+    pub restored_text: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct PresetSelectBody {
+    pub preset: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct PresetEntry {
+    pub id: str,
+    pub active: bool,
+    pub locked: bool,
+}
+
+@derive(std.Json, Eq, Show)
+struct PresetsListResponse {
+    pub active_preset: str,
+    pub policy_locked: bool,
+    pub presets: Vec<PresetEntry>,
+}
+
+@derive(std.Json, Eq, Show)
+struct StatusResponseBody {
+    pub version: str,
+    pub active_preset: str,
+    pub policy_locked: bool,
+    pub policy_version: u64,
+    pub extra_rules_count: u64,
+    pub blocked_ai_hosts_count: u64,
+    pub requests_total: u64,
+    pub redactions_total: u64,
+    pub blocked_total: u64,
+    pub audit_errors_total: u64,
+}
+
+@derive(std.Json, Eq, Show)
+struct PolicyAckResponse {
+    pub status: str,
+    pub policy_version: u64,
+    pub policy_locked: bool,
+}
+
+fn json_resp(status: u16, body: str) -> GatewayResponse {
+    GatewayResponse {
+        status,
+        content_type: "application/json",
+        body: body.clone(),
+    }
+}
+
+fn err_resp(status: u16, code: str, msg: str) -> GatewayResponse {
+    json_resp(status, std.json.encode(ErrorResponse { error: msg.clone(), code: code.clone() }))
+}
+
+/// Constant-time bearer check: extracts token after `Bearer ` prefix (case-insensitive).
+fn check_bearer_auth(cfg: GatewayConfig, auth_header: str) -> bool {
+    if cfg.bearer_token.len() == 0 {
+        return true
+    }
+    let trimmed = std.text.trim(auth_header)
+    let lower = std.text.ascii_lower_str(trimmed)
+    if !std.text.starts_with(lower, "bearer ") {
+        return false
+    }
+    let candidate = std.text.trim(slice_str(trimmed, 7, trimmed.len()))
+    iw.core.verify_bearer_constant_time(candidate, cfg.bearer_token)
+}
+
+/// Renders Prometheus exposition metrics text.
+pub fn render_prometheus_metrics(state: GatewayState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("# HELP ironwarden_requests_total Total HTTP requests handled by gateway.\n")
+    b.push_str("# TYPE ironwarden_requests_total counter\n")
+    b.push_str("ironwarden_requests_total ")
+    b.push_u64(state.requests_total)
+    b.push_str("\n# HELP ironwarden_redactions_total Total PII redactions performed.\n")
+    b.push_str("# TYPE ironwarden_redactions_total counter\n")
+    b.push_str("ironwarden_redactions_total ")
+    b.push_u64(state.redactions_total)
+    b.push_str("\n# HELP ironwarden_blocked_total Total requests blocked by policy or guardrails.\n")
+    b.push_str("# TYPE ironwarden_blocked_total counter\n")
+    b.push_str("ironwarden_blocked_total ")
+    b.push_u64(state.blocked_total)
+    b.push_str("\n# HELP ironwarden_audit_errors_total Total audit append failures.\n")
+    b.push_str("# TYPE ironwarden_audit_errors_total counter\n")
+    b.push_str("ironwarden_audit_errors_total ")
+    b.push_u64(state.audit_errors_total)
+    b.push_byte(10)
+    b.finish()
+}
+
+/// Counts non-empty rule entries roughly by scanning for `- id:` / `id:` markers in YAML.
+fn count_yaml_rules(yaml: str) -> u64 {
+    if std.text.trim(yaml).len() == 0 {
+        return 0
+    }
+    std.text.count(yaml, "pattern:")
+}
+
+/// Extracts path without query string.
+fn strip_query(path: str) -> str {
+    let qpos: Option<u64> = try { Option.Some(std.text.find(path, "?")?) } catch { std.NotFound { .. } => Option.None }
+    match qpos {
+        .Some(idx) => slice_str(path, 0, idx),
+        .None => path.clone(),
+    }
+}
+
+/// Typed-effect HTTP request dispatcher for IronWarden Gateway.
+/// Handles health, metrics, proxy.pac, LLM proxy endpoints (`/v1/chat/completions`,
+/// `/v1/messages`), and control-plane endpoints (`/api/v1/*`).
+pub fn handle_gateway_request(
+    cfg: GatewayConfig,
+    mut state: GatewayState,
+    req: GatewayRequest,
+) -> GatewayResponse needs { iw.core.PiiShield, iw.core.AuditLedger, iw.core.UpstreamLlm } {
+    state.requests_total = state.requests_total + 1
+    let method = std.text.ascii_upper_str(std.text.trim(req.method))
+    let clean_path = strip_query(req.path)
+
+    // Enforce blocked AI host policy before forwarding or inspecting.
+    if req.host.len() > 0 && is_blocked_ai_host(req.host, state.blocked_hosts) {
+        state.blocked_total = state.blocked_total + 1
+        return err_resp(403, "host_blocked", "AI host is blocked by managed policy")
+    }
+
+    // Public endpoints (no bearer required).
+    if method == "GET" && clean_path == "/health" {
+        return json_resp(200, std.json.encode(HealthResponse {
+            status: "ok",
+            version: cfg.version.clone(),
+        }))
+    }
+    if method == "GET" && clean_path == "/metrics" {
+        return GatewayResponse {
+            status: 200,
+            content_type: "text/plain; version=0.0.4",
+            body: render_prometheus_metrics(state),
+        }
+    }
+    if method == "GET" && clean_path == "/proxy.pac" {
+        return GatewayResponse {
+            status: 200,
+            content_type: "application/x-ns-proxy-autoconfig",
+            body: render_pac_script(cfg.pac_port, state.custom_hosts, state.blocked_hosts),
+        }
+    }
+
+    // Authenticated API & proxy routes.
+    let requires_auth = std.text.starts_with(clean_path, "/api/v1/") || std.text.starts_with(clean_path, "/v1/")
+    if requires_auth && !check_bearer_auth(cfg, req.authorization) {
+        return err_resp(401, "unauthorized", "missing or invalid bearer token")
+    }
+
+    // LLM Proxy routes: sanitize prompt -> audit -> forward sanitized body -> rehydrate reply.
+    if method == "POST" && (clean_path == "/v1/chat/completions" || clean_path == "/v1/messages") {
+        let (sanitized_body, n_red, token_map, is_blocked) = scrub_json_prompts_with_tokens(req.body, true)
+        state.redactions_total = state.redactions_total + n_red
+
+        let synthetic_report = iw.core.ScrubbingReport {
+            sanitized_text: sanitized_body.clone(),
+            is_blocked,
+            redactions: Vec.new<iw.core.Redaction>(),
+            token_map: token_map.clone(),
+            execution_time_ms: 0,
+            potential_misses: Vec.new<iw.core.PotentialMiss>(),
+        }
+        try {
+            iw.core.AuditLedger.append_event(synthetic_report, req.body, cfg.default_username)?
+        } catch {
+            _ => {
+                state.audit_errors_total = state.audit_errors_total + 1
+            },
+        }
+        if is_blocked {
+            state.blocked_total = state.blocked_total + 1
+            return err_resp(403, "pii_blocked", "request blocked by IronWarden guardrails")
+        }
+        let upstream_reply = try {
+            iw.core.UpstreamLlm.complete_json(cfg.upstream_url, cfg.upstream_api_key, sanitized_body)?
+        } catch {
+            iw.core.GatewayError.HostBlocked(msg) => {
+                state.blocked_total = state.blocked_total + 1
+                return err_resp(403, "host_blocked", msg)
+            },
+            iw.core.GatewayError.Unauthorized(msg) => {
+                return err_resp(401, "upstream_unauthorized", msg)
+            },
+            iw.core.GatewayError.Timeout(msg) => {
+                return err_resp(504, "upstream_timeout", msg)
+            },
+            iw.core.GatewayError.BadRequest(msg) => {
+                return err_resp(400, "bad_request", msg)
+            },
+            iw.core.GatewayError.UpstreamError(msg) => {
+                return err_resp(502, "upstream_error", msg)
+            },
+            iw.core.GatewayError.InternalError(msg) => {
+                return err_resp(500, "internal_error", msg)
+            },
+        }
+        let restored = iw.core.PiiShield.restore(upstream_reply, token_map)
+        return json_resp(200, restored)
+    }
+
+    if method == "GET" && clean_path == "/api/v1/status" {
+        let active = iw.core.PiiShield.active_preset()
+        return json_resp(200, std.json.encode(StatusResponseBody {
+            version: cfg.version.clone(),
+            active_preset: active.as_str(),
+            policy_locked: state.policy_locked,
+            policy_version: state.policy_version,
+            extra_rules_count: state.extra_rules_count,
+            blocked_ai_hosts_count: state.blocked_hosts.len(),
+            requests_total: state.requests_total,
+            redactions_total: state.redactions_total,
+            blocked_total: state.blocked_total,
+            audit_errors_total: state.audit_errors_total,
+        }))
+    }
+
+    if method == "POST" && clean_path == "/api/v1/scrub" {
+        let parsed = try {
+            std.json.decode<ScrubRequestBody>(req.body)?
+        } catch {
+            std.json.Bad { .. } => { return err_resp(400, "invalid_json", "expected {\"text\": \"...\"}") },
+        }
+        let report = iw.core.PiiShield.sanitize(parsed.text, parsed.check_injection)
+        state.redactions_total = state.redactions_total + report.redactions.len()
+        if report.is_blocked {
+            state.blocked_total = state.blocked_total + 1
+        }
+        try {
+            iw.core.AuditLedger.append_event(report, parsed.text, cfg.default_username)?
+        } catch {
+            _ => {
+                state.audit_errors_total = state.audit_errors_total + 1
+            },
+        }
+        return json_resp(200, std.json.encode(report))
+    }
+
+    if method == "POST" && clean_path == "/api/v1/restore" {
+        let parsed = try {
+            std.json.decode<RestoreRequestBody>(req.body)?
+        } catch {
+            std.json.Bad { .. } => { return err_resp(400, "invalid_json", "expected {\"text\": \"...\", \"token_map\": {...}}") },
+        }
+        let restored = iw.core.PiiShield.restore(parsed.text, parsed.token_map)
+        return json_resp(200, std.json.encode(RestoreResponseBody { restored_text: restored }))
+    }
+
+    if method == "GET" && clean_path == "/api/v1/presets" {
+        let active = iw.core.PiiShield.active_preset()
+        let all: [iw.core.PresetId; 5] = [.FullSovereign, .GreekEu, .Gdpr, .Hipaa, .PciDss]
+        let entries = Vec.new<PresetEntry>()
+        loop (i: u64 = 0) {
+            if i >= 5 {
+                break
+            }
+            let p = all[i]
+            let is_locked = match state.locked_preset {
+                .Some(lp) => state.policy_locked && lp == p,
+                .None => false,
+            }
+            entries.push(PresetEntry {
+                id: p.as_str(),
+                active: p == active,
+                locked: is_locked,
+            })
+            continue(i + 1)
+        }
+        return json_resp(200, std.json.encode(PresetsListResponse {
+            active_preset: active.as_str(),
+            policy_locked: state.policy_locked,
+            presets: entries,
+        }))
+    }
+
+    if method == "POST" && clean_path == "/api/v1/presets/select" {
+        let parsed = try {
+            std.json.decode<PresetSelectBody>(req.body)?
+        } catch {
+            std.json.Bad { .. } => { return err_resp(400, "invalid_json", "expected {\"preset\": \"...\"}") },
+        }
+        let target = match iw.core.PresetId.from_str(parsed.preset) {
+            .Some(p) => p,
+            .None => { return err_resp(400, "unknown_preset", "unrecognized preset id") },
+        }
+        if state.policy_locked {
+            match state.locked_preset {
+                .Some(lp) => {
+                    if target != lp {
+                        return err_resp(403, "policy_locked", "preset is locked by managed enterprise policy")
+                    }
+                },
+                .None => {},
+            }
+        }
+        try {
+            iw.core.PiiShield.set_preset(target)?
+        } catch {
+            iw.core.ShieldError.PolicyLocked(msg) => {
+                return err_resp(403, "policy_locked", msg)
+            },
+            _ => {
+                return err_resp(500, "shield_error", "failed to switch preset")
+            },
+        }
+        return json_resp(200, std.json.encode(PolicyAckResponse {
+            status: "ok",
+            policy_version: state.policy_version,
+            policy_locked: state.policy_locked,
+        }))
+    }
+
+    if method == "GET" && clean_path == "/api/v1/audit/verify" {
+        let report = try {
+            iw.core.AuditLedger.verify_chain()?
+        } catch {
+            _ => {
+                return err_resp(500, "audit_error", "failed to verify audit ledger chain")
+            },
+        }
+        return json_resp(200, std.json.encode(report))
+    }
+
+    if method == "POST" && clean_path == "/api/v1/policy/apply" {
+        let policy = try {
+            std.json.decode<iw.core.ManagedPolicy>(req.body)?
+        } catch {
+            std.json.Bad { .. } => { return err_resp(400, "invalid_json", "invalid ManagedPolicy JSON") },
+        }
+        try {
+            iw.core.PiiShield.apply_managed_policy(policy)?
+        } catch {
+            iw.core.ShieldError.PolicyLocked(msg) => {
+                return err_resp(403, "policy_locked", msg)
+            },
+            _ => {
+                return err_resp(400, "policy_error", "failed to apply managed policy")
+            },
+        }
+        state.policy_version = policy.policy_version
+        state.locked_preset = policy.locked_preset
+        state.policy_locked = match policy.locked_preset {
+            .Some(_) => true,
+            .None => false,
+        }
+        state.custom_hosts = policy.custom_ai_hosts.clone()
+        state.blocked_hosts = policy.blocked_ai_hosts.clone()
+        state.extra_rules_count = count_yaml_rules(policy.extra_rules_yaml)
+        return json_resp(200, std.json.encode(PolicyAckResponse {
+            status: "applied",
+            policy_version: state.policy_version,
+            policy_locked: state.policy_locked,
+        }))
+    }
+
+    if method == "POST" && clean_path == "/api/v1/policy/clear" {
+        iw.core.PiiShield.clear_managed_policy()
+        state.policy_locked = false
+        state.locked_preset = .None
+        state.policy_version = 0
+        state.custom_hosts = Vec.new<str>()
+        state.blocked_hosts = Vec.new<str>()
+        state.extra_rules_count = 0
+        return json_resp(200, std.json.encode(PolicyAckResponse {
+            status: "cleared",
+            policy_version: 0,
+            policy_locked: false,
+        }))
+    }
+
+    err_resp(404, "not_found", "route not found")
+}
+
+/// Converts a transport-neutral `GatewayResponse` into an `http.Response`.
+pub fn gateway_response_to_http(r: GatewayResponse) -> http.Response {
+    let base = http.Response.text(r.status, r.body.clone())
+    base.with_content_type(r.content_type)
+}
+
+/// Converts an `http.Method` enum value into its uppercase HTTP verb string.
+pub fn method_to_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+/// Live `http.Request` bridge invoking `handle_gateway_request`.
+pub fn dispatch_http_request(
+    cfg: GatewayConfig,
+    mut state: GatewayState,
+    req: http.Request,
+) -> http.Response needs { iw.core.PiiShield, iw.core.AuditLedger, iw.core.UpstreamLlm } {
+    let path_str = std.text.from_utf8_lossy(req.path())
+    let body_str = std.text.from_utf8_lossy(req.body_bytes())
+    let host_str = match req.header("host") {
+        .Some(h) => h,
+        .None => "",
+    }
+    let auth_str = match req.header("authorization") {
+        .Some(a) => a,
+        .None => "",
+    }
+    let gw_req = GatewayRequest {
+        method: method_to_str(req.method()),
+        path: path_str,
+        host: host_str,
+        authorization: auth_str,
+        body: body_str,
+    }
+    gateway_response_to_http(handle_gateway_request(cfg, mut state, gw_req))
+}

@@ -1,0 +1,300 @@
+namespace iw.app
+
+// ── Property-Based Tests (pkg/verify) ─────────────────────────────────────────
+
+test "verify_sse_chunk_split_invariance" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 150, name: "sse_chunk_split_invariance" }) { mut t =>
+        let afm = iw.warden.generate_valid_test_afm(10_000_000 + t.pick(80_000_000))
+        let tmap = Map.new<str, str>()
+        tmap.insert("[AFM_1]", afm.clone())
+        tmap.insert("[SSN_2]", "123-45-6789")
+        let template = "Report: AFM=[AFM_1], SSN=[SSN_2], status=OK."
+        let expected = "Report: AFM=${afm}, SSN=123-45-6789, status=OK."
+        let s1 = t.pick(template.len() + 1)
+        let s2 = s1 + t.pick(template.len() - s1 + 1)
+        let sr = iw.gateway.StreamRestorer.new(tmap)
+        let got = sr.push_chunk(iw.gateway.slice_str(template, 0, s1))
+        got.push(sr.push_chunk(iw.gateway.slice_str(template, s1, s2)))
+        got.push(sr.push_chunk(iw.gateway.slice_str(template, s2, template.len())))
+        got.push(sr.flush())
+        got == expected
+    }
+}
+
+test "verify_protobuf_scrub_framing_invariance" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 100, name: "protobuf_scrub_framing" }) { mut t =>
+        let opaque_len = 1 + t.pick(16)
+        let opaque_bytes = Vec.new<u8>()
+        let i: u64 = 0
+        while i < opaque_len {
+            // Non-UTF8 opaque bytes (0x80..0xF7) must remain untouched.
+            opaque_bytes.push((128 + t.pick(120)).to_u8())
+            i = i + 1
+        }
+        // Build valid protobuf: field 1 = PII text string, field 2 = opaque bytes
+        let text = "SSN 123-45-6789"
+        let msg = Vec.new<u8>()
+        msg.push(0x0Au8)
+        for b in iw.gateway.encode_varint(text.len()) { msg.push(b) }
+        for b in std.bytes.of_str(text) { msg.push(b) }
+        msg.push(0x12u8)
+        for b in iw.gateway.encode_varint(opaque_bytes.len()) { msg.push(b) }
+        for b in opaque_bytes { msg.push(b) }
+
+        let eng_box = std.hot.box_new(iw.warden.WardenEngine.new(.FullSovereign))
+        let ok = provide { LiveEngineShield(eng_box) } {
+            let (out, cnt) = iw.gateway.scrub_protobuf_bytes(msg, 8)
+            let valid = iw.gateway.validate_protobuf_structure(out)
+            let tail_ok = out.len() >= opaque_bytes.len()
+            if tail_ok {
+                let start = out.len() - opaque_bytes.len()
+                let j: u64 = 0
+                while j < opaque_bytes.len() {
+                    if out[start + j] != opaque_bytes[j] {
+                        tail_ok = false
+                    }
+                    j = j + 1
+                }
+            }
+            valid && cnt > 0 && tail_ok
+        }
+        let _d = std.hot.try_box_drop<iw.warden.WardenEngine>(eng_box)
+        ok
+    }
+}
+
+test "verify_greek_afm_check_digit_soundness" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 200, name: "greek_afm_soundness" }) { mut t =>
+        let prefix = 10_000_000 + t.pick(89_000_000)
+        let valid = iw.warden.generate_valid_test_afm(prefix)
+        let valid_ok = iw.warden.is_valid_afm(valid)
+        let bs = std.bytes.of_str(valid)
+        let delta = 1 + t.pick(9)
+        let last_digit = (bs[8] - 48).to_u64()
+        let bad_digit = ((last_digit + delta) % 10).to_u8() + 48
+        let mutated = Vec.new<u8>()
+        let i: u64 = 0
+        while i < 8 {
+            mutated.push(bs[i])
+            i = i + 1
+        }
+        mutated.push(bad_digit)
+        let bad_str = std.text.from_utf8_lossy(mutated)
+        valid_ok && !iw.warden.is_valid_afm(bad_str)
+    }
+}
+
+test "verify_luhn_pan_check_digit_soundness" {
+    verify.property(verify.TrialOptions { seed: 404, trials: 200, name: "luhn_pan_soundness" }) { mut t =>
+        let prefix = "4532"
+        let i: u64 = 0
+        while i < 11 {
+            let d = t.pick(10)
+            prefix.push("${d}")
+            i = i + 1
+        }
+        let valid = iw.warden.generate_valid_test_luhn(prefix)
+        let valid_ok = iw.warden.is_valid_luhn_digits(valid)
+        let bs = std.bytes.of_str(valid)
+        let delta = 1 + t.pick(9)
+        let last_digit = (bs[bs.len() - 1] - 48).to_u64()
+        let bad_digit = ((last_digit + delta) % 10).to_u8() + 48
+        let mutated = Vec.new<u8>()
+        i = 0
+        while i + 1 < bs.len() {
+            mutated.push(bs[i])
+            i = i + 1
+        }
+        mutated.push(bad_digit)
+        let bad_str = std.text.from_utf8_lossy(mutated)
+        valid_ok && !iw.warden.is_valid_luhn_digits(bad_str)
+    }
+}
+
+// ── Exhaustive Finite-State Model Check (pkg/verify) ──────────────────────────
+// Models (PolicyState, AuditState) proving:
+//  1) While Locked(p), no transition switches active_preset away from p.
+//  2) Any tamper transition (TamperCiphertext, TamperPrevHash, DeleteRow) => !chain_intact.
+//  3) GdprPurgeUser preserves chain_intact == true when untampered.
+
+@derive(Eq, Hash, Show, Copy)
+struct PolicyAuditState {
+    pub policy_locked: bool,
+    pub locked_preset: u8,
+    pub active_preset: u8,
+    pub has_rows: bool,
+    pub gdpr_purged: bool,
+    pub tampered: bool,
+    pub chain_intact: bool,
+}
+
+@derive(Eq, Show, Copy)
+enum PolicyAuditAction {
+    SwitchPreset(u8),
+    LockPreset(u8),
+    ClearLock,
+    AppendRow,
+    GdprPurgeUser,
+    TamperCiphertext,
+    TamperPrevHash,
+    DeleteRow,
+}
+
+@derive(Copy)
+struct PolicyAuditModel {}
+
+impl verify.Model<PolicyAuditState, PolicyAuditAction> for PolicyAuditModel {
+    fn init(_m: Self, mut out: Vec<PolicyAuditState>) {
+        out.push(PolicyAuditState {
+            policy_locked: false,
+            locked_preset: 0,
+            active_preset: 0,
+            has_rows: false,
+            gdpr_purged: false,
+            tampered: false,
+            chain_intact: true,
+        })
+    }
+
+    fn actions(_m: Self, s: PolicyAuditState, mut out: Vec<PolicyAuditAction>) {
+        out.push(PolicyAuditAction.SwitchPreset(0))
+        out.push(PolicyAuditAction.SwitchPreset(1))
+        out.push(PolicyAuditAction.SwitchPreset(2))
+        out.push(PolicyAuditAction.LockPreset(1))
+        out.push(PolicyAuditAction.LockPreset(2))
+        if s.policy_locked {
+            out.push(PolicyAuditAction.ClearLock)
+        }
+        out.push(PolicyAuditAction.AppendRow)
+        if s.has_rows {
+            out.push(PolicyAuditAction.GdprPurgeUser)
+            out.push(PolicyAuditAction.TamperCiphertext)
+            out.push(PolicyAuditAction.TamperPrevHash)
+            out.push(PolicyAuditAction.DeleteRow)
+        }
+    }
+
+    fn step(_m: Self, s: PolicyAuditState, a: PolicyAuditAction) -> Option<PolicyAuditState> {
+        match a {
+            .SwitchPreset(p) => {
+                if s.policy_locked && p != s.locked_preset {
+                    return .None
+                }
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: p,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: s.tampered,
+                    chain_intact: s.chain_intact,
+                })
+            },
+            .LockPreset(p) => {
+                .Some(PolicyAuditState {
+                    policy_locked: true,
+                    locked_preset: p,
+                    active_preset: p,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: s.tampered,
+                    chain_intact: s.chain_intact,
+                })
+            },
+            .ClearLock => {
+                .Some(PolicyAuditState {
+                    policy_locked: false,
+                    locked_preset: 0,
+                    active_preset: s.active_preset,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: s.tampered,
+                    chain_intact: s.chain_intact,
+                })
+            },
+            .AppendRow => {
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: s.active_preset,
+                    has_rows: true,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: s.tampered,
+                    chain_intact: s.chain_intact,
+                })
+            },
+            .GdprPurgeUser => {
+                if !s.has_rows {
+                    return .None
+                }
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: s.active_preset,
+                    has_rows: s.has_rows,
+                    gdpr_purged: true,
+                    tampered: s.tampered,
+                    chain_intact: !s.tampered,
+                })
+            },
+            .TamperCiphertext => {
+                if !s.has_rows { return .None }
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: s.active_preset,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: true,
+                    chain_intact: false,
+                })
+            },
+            .TamperPrevHash => {
+                if !s.has_rows { return .None }
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: s.active_preset,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: true,
+                    chain_intact: false,
+                })
+            },
+            .DeleteRow => {
+                if !s.has_rows { return .None }
+                .Some(PolicyAuditState {
+                    policy_locked: s.policy_locked,
+                    locked_preset: s.locked_preset,
+                    active_preset: s.active_preset,
+                    has_rows: s.has_rows,
+                    gdpr_purged: s.gdpr_purged,
+                    tampered: true,
+                    chain_intact: false,
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PolicyAuditState, mut broken: Vec<verify.FailureId>) {
+        if s.policy_locked && s.active_preset != s.locked_preset {
+            broken.push(verify.FailureId.invariant("locked_preset_violated", verify.FailureKind.Custom("locked_preset_violated")))
+        }
+        if s.tampered && s.chain_intact {
+            broken.push(verify.FailureId.invariant("tamper_went_undetected", verify.FailureKind.Custom("tamper_went_undetected")))
+        }
+        if s.gdpr_purged && !s.tampered && !s.chain_intact {
+            broken.push(verify.FailureId.invariant("gdpr_purge_broke_chain", verify.FailureKind.Custom("gdpr_purge_broke_chain")))
+        }
+    }
+}
+
+test "verify_policy_and_audit_model_exhaustive" {
+    let sp = verify.spec<PolicyAuditModel, PolicyAuditState, PolicyAuditAction>(PolicyAuditModel {})
+    let _space = sp.explore(verify.ExploreOptions {
+        name: "policy_and_audit_state_space",
+        max_states: .Some(10_000),
+        max_depth: .Some(16),
+        deadlock: false,
+    })
+}

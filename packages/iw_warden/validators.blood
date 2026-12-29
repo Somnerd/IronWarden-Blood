@@ -1,0 +1,382 @@
+namespace iw.warden
+
+fn is_ascii_digit_u8(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_ascii_upper_u8(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+fn is_ascii_lower_u8(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+fn to_upper_ascii_u8(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn digit_val(b: u8) -> u64 {
+    (b - 48u8).to_u64()
+}
+
+fn is_all_zero_digits(digits: [u8]) -> bool {
+    let n = digits.len
+    if n == 0 { return true }
+    loop (i: u64 = 0) {
+        if i >= n { return true }
+        if digits[i] != 48u8 { return false }
+        continue(i + 1)
+    }
+}
+
+fn check_luhn_digit_slice(digits: [u8]) -> bool {
+    let n = digits.len
+    if n < 2 || is_all_zero_digits(digits) {
+        return false
+    }
+    loop (i: u64 = 0, sum: u64 = 0, dbl: bool = false) {
+        if i >= n {
+            return sum % 10 == 0
+        }
+        let idx = n - 1 - i
+        let b = digits[idx]
+        if !is_ascii_digit_u8(b) {
+            return false
+        }
+        let d = digit_val(b)
+        let add = if dbl {
+            let x = d * 2
+            if x > 9 { x - 9 } else { x }
+        } else {
+            d
+        }
+        continue(i + 1, sum + add, !dbl)
+    }
+}
+
+fn compute_luhn_check_digit(prefix: [u8]) -> u64 {
+    let n = prefix.len
+    loop (i: u64 = 0, sum: u64 = 0, dbl: bool = true) {
+        if i >= n {
+            return (10 - (sum % 10)) % 10
+        }
+        let idx = n - 1 - i
+        let d = digit_val(prefix[idx])
+        let add = if dbl {
+            let x = d * 2
+            if x > 9 { x - 9 } else { x }
+        } else {
+            d
+        }
+        continue(i + 1, sum + add, !dbl)
+    }
+}
+
+/// Validates a Greek AFM (Tax Identification Number): exactly 9 ASCII digits,
+/// not all zeros, satisfying `sum(d_i * 2^(8-i)) % 11 % 10 == d_8`.
+pub fn is_valid_afm(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    if bs.len != 9 {
+        return false
+    }
+    if is_all_zero_digits(bs) {
+        return false
+    }
+    loop (i: u64 = 0, weight: u64 = 256, sum: u64 = 0) {
+        if i == 8 {
+            if !is_ascii_digit_u8(bs[8]) { return false }
+            let check = (sum % 11) % 10
+            return check == digit_val(bs[8])
+        }
+        if !is_ascii_digit_u8(bs[i]) {
+            return false
+        }
+        continue(i + 1, weight / 2, sum + digit_val(bs[i]) * weight)
+    }
+}
+
+/// Generates a mathematically valid 9-digit Greek AFM from an 8-digit base.
+/// If `prefix8` is 0 or exceeds 99_999_999, it falls back to `12345678`.
+pub fn generate_valid_test_afm(prefix8: u64) -> str {
+    let base = if prefix8 == 0 || prefix8 > 99999999 { 12345678u64 } else { prefix8 }
+    let digits = Vec.new<u64>()
+    let tmp = base
+    loop (k: u64 = 0, rem: u64 = tmp) {
+        if k >= 8 { break }
+        digits.push(rem % 10)
+        continue(k + 1, rem / 10)
+    }
+    let out = std.text.Builder.new()
+    loop (i: u64 = 0, weight: u64 = 256, sum: u64 = 0) {
+        if i >= 8 {
+            let check = (sum % 11) % 10
+            out.push_u64(check)
+            break
+        }
+        let d = digits[7 - i]
+        out.push_u64(d)
+        continue(i + 1, weight / 2, sum + d * weight)
+    }
+    out.finish()
+}
+
+/// Validates a Greek AMKA (Social Security Number): exactly 11 ASCII digits,
+/// non-zero, valid DDMMYY calendar prefix, and valid Luhn check digit.
+pub fn is_valid_amka(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    if bs.len != 11 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 11 { break }
+        if !is_ascii_digit_u8(bs[i]) { return false }
+        continue(i + 1)
+    }
+    let day = digit_val(bs[0]) * 10 + digit_val(bs[1])
+    let month = digit_val(bs[2]) * 10 + digit_val(bs[3])
+    if month < 1 || month > 12 || day < 1 || day > 31 {
+        return false
+    }
+    if month == 2 && day > 29 {
+        return false
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) && day > 30 {
+        return false
+    }
+    check_luhn_digit_slice(bs)
+}
+
+/// Generates a valid 11-digit Greek AMKA test value from a 6-digit `ddmmyy` string and 4-digit serial.
+pub fn generate_valid_test_amka(ddmmyy: str, serial4: u64) -> str {
+    let b = std.text.Builder.new()
+    let prefix = if ddmmyy.len() == 6 { ddmmyy } else { "010190" }
+    b.push_str(prefix)
+    let ser = serial4 % 10000
+    let d0 = ser / 1000
+    let d1 = (ser / 100) % 10
+    let d2 = (ser / 10) % 10
+    let d3 = ser % 10
+    b.push_u64(d0)
+    b.push_u64(d1)
+    b.push_u64(d2)
+    b.push_u64(d3)
+    let base = b.to_str()
+    let check = compute_luhn_check_digit(std.bytes.of_str(base).view_of())
+    b.push_u64(check)
+    b.finish()
+}
+
+/// Validates a pure ASCII digit string with the Luhn mod-10 algorithm (length >= 2).
+pub fn is_valid_luhn_digits(digits: str) -> bool {
+    check_luhn_digit_slice(std.bytes.of_str(digits).view_of())
+}
+
+/// Validates a payment card PAN (13–19 digits, allowing space and hyphen separators only)
+/// using the Luhn mod-10 checksum.
+pub fn is_valid_luhn(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let clean = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= bs.len { break }
+        let ch = bs[i]
+        if is_ascii_digit_u8(ch) {
+            clean.push(ch)
+        } else if ch == 32u8 || ch == 45u8 {
+            // Allow space or hyphen separator in payment card PANs
+        } else {
+            return false
+        }
+        continue(i + 1)
+    }
+    let len = clean.len()
+    if len < 13 || len > 19 {
+        return false
+    }
+    check_luhn_digit_slice(clean.view_of())
+}
+
+/// Computes and appends a Luhn check digit to a numeric prefix string.
+pub fn generate_valid_test_luhn(prefix_digits: str) -> str {
+    let bv = std.bytes.of_str(prefix_digits)
+    let bs = bv.view_of()
+    let clean = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= bs.len { break }
+        if is_ascii_digit_u8(bs[i]) {
+            clean.push(bs[i])
+        }
+        continue(i + 1)
+    }
+    let check = compute_luhn_check_digit(clean.view_of())
+    let out = std.text.Builder.from_str(prefix_digits)
+    out.push_u64(check)
+    out.finish()
+}
+
+/// Validates an IBAN using ISO-7064 Mod-97 (supports Greek 27-char IBANs and EU/international IBANs).
+pub fn is_valid_iban(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let clean = Vec.new<u8>()
+    loop (i: u64 = 0) {
+        if i >= bs.len { break }
+        let ch = bs[i]
+        if ch == 32u8 || ch == 45u8 {
+            // Ignore spaces and hyphens
+        } else if is_ascii_digit_u8(ch) || is_ascii_upper_u8(ch) {
+            clean.push(ch)
+        } else if is_ascii_lower_u8(ch) {
+            clean.push(to_upper_ascii_u8(ch))
+        } else {
+            return false
+        }
+        continue(i + 1)
+    }
+    let len = clean.len()
+    if len < 15 || len > 34 {
+        return false
+    }
+    let sl = clean.view_of()
+    // Country code must be 2 ASCII letters; check digits must be 2 ASCII digits.
+    if !is_ascii_upper_u8(sl[0]) || !is_ascii_upper_u8(sl[1]) {
+        return false
+    }
+    if !is_ascii_digit_u8(sl[2]) || !is_ascii_digit_u8(sl[3]) {
+        return false
+    }
+    // Greek IBANs are strictly 27 characters.
+    if sl[0] == 71u8 && sl[1] == 82u8 && len != 27 {
+        return false
+    }
+    // Rearrange first 4 bytes to end and stream mod-97.
+    loop (i: u64 = 0, rem: u64 = 0) {
+        if i >= len {
+            return rem == 1
+        }
+        let pos = (i + 4) % len
+        let ch = sl[pos]
+        if is_ascii_digit_u8(ch) {
+            continue(i + 1, (rem * 10 + digit_val(ch)) % 97)
+        } else {
+            let v = (ch - 55u8).to_u64() // 'A'(65) -> 10 .. 'Z'(90) -> 35
+            let r1 = (rem * 10 + (v / 10)) % 97
+            let r2 = (r1 * 10 + (v % 10)) % 97
+            continue(i + 1, r2)
+        }
+    }
+}
+
+/// Validates a US Social Security Number (3-2-4 format, optional `-` or ` ` separators).
+/// Rejects area `000`, `666`, `900–999`, group `00`, and serial `0000`.
+pub fn is_valid_ssn(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    let len = bs.len
+    let d0: u8 = 0u8
+    let d1: u8 = 0u8
+    let d2: u8 = 0u8
+    let d3: u8 = 0u8
+    let d4: u8 = 0u8
+    let d5: u8 = 0u8
+    let d6: u8 = 0u8
+    let d7: u8 = 0u8
+    let d8: u8 = 0u8
+    if len == 11 {
+        let sep1 = bs[3]
+        let sep2 = bs[6]
+        if (sep1 != 45u8 && sep1 != 32u8) || sep1 != sep2 {
+            return false
+        }
+        d0 = bs[0]
+        d1 = bs[1]
+        d2 = bs[2]
+        d3 = bs[4]
+        d4 = bs[5]
+        d5 = bs[7]
+        d6 = bs[8]
+        d7 = bs[9]
+        d8 = bs[10]
+    } else if len == 9 {
+        d0 = bs[0]
+        d1 = bs[1]
+        d2 = bs[2]
+        d3 = bs[3]
+        d4 = bs[4]
+        d5 = bs[5]
+        d6 = bs[6]
+        d7 = bs[7]
+        d8 = bs[8]
+    } else {
+        return false
+    }
+    if !is_ascii_digit_u8(d0) || !is_ascii_digit_u8(d1) || !is_ascii_digit_u8(d2)
+        || !is_ascii_digit_u8(d3) || !is_ascii_digit_u8(d4)
+        || !is_ascii_digit_u8(d5) || !is_ascii_digit_u8(d6)
+        || !is_ascii_digit_u8(d7) || !is_ascii_digit_u8(d8)
+    {
+        return false
+    }
+    let area = digit_val(d0) * 100 + digit_val(d1) * 10 + digit_val(d2)
+    let group = digit_val(d3) * 10 + digit_val(d4)
+    let serial = digit_val(d5) * 1000 + digit_val(d6) * 100 + digit_val(d7) * 10 + digit_val(d8)
+    if area == 0 || area == 666 || area >= 900 {
+        return false
+    }
+    if group == 0 || serial == 0 {
+        return false
+    }
+    true
+}
+
+/// Validates a US healthcare National Provider Identifier (10 digits, Luhn check with `80840` prefix).
+pub fn is_valid_npi(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    if bs.len != 10 {
+        return false
+    }
+    if bs[0] != 49u8 && bs[0] != 50u8 {
+        // CMS NPIs begin with 1 or 2.
+        return false
+    }
+    let full = Vec.new<u8>()
+    full.push(56u8)
+    full.push(48u8)
+    full.push(56u8)
+    full.push(52u8)
+    full.push(48u8)
+    loop (i: u64 = 0) {
+        if i >= 10 { break }
+        if !is_ascii_digit_u8(bs[i]) { return false }
+        full.push(bs[i])
+        continue(i + 1)
+    }
+    check_luhn_digit_slice(full.view_of())
+}
+
+/// Validates a US DEA registration number (`[A-Z]{2}[0-9]{7}` with standard mod-10 checksum).
+pub fn is_valid_dea(s: str) -> bool {
+    let bv = std.bytes.of_str(s)
+    let bs = bv.view_of()
+    if bs.len != 9 {
+        return false
+    }
+    let c0 = to_upper_ascii_u8(bs[0])
+    let c1 = to_upper_ascii_u8(bs[1])
+    if !is_ascii_upper_u8(c0) || !is_ascii_upper_u8(c1) {
+        return false
+    }
+    loop (i: u64 = 2) {
+        if i >= 9 { break }
+        if !is_ascii_digit_u8(bs[i]) { return false }
+        continue(i + 1)
+    }
+    let odd_sum = digit_val(bs[2]) + digit_val(bs[4]) + digit_val(bs[6])
+    let even_sum = digit_val(bs[3]) + digit_val(bs[5]) + digit_val(bs[7])
+    let check = (odd_sum + 2 * even_sum) % 10
+    check == digit_val(bs[8])
+}

@@ -1,0 +1,149 @@
+namespace iw.core
+
+test "preset roundtrip and parsing" {
+    assert PresetId.from_str("full_sovereign") == .Some(.FullSovereign)
+    assert PresetId.from_str("GREEK_EU") == .Some(.GreekEu)
+    assert PresetId.from_str("gdpr") == .Some(.Gdpr)
+    assert PresetId.from_str("hipaa") == .Some(.Hipaa)
+    assert PresetId.from_str("pci_dss") == .Some(.PciDss)
+    assert PresetId.from_str("unknown") == .None
+    assert PresetId.Hipaa.as_str() == "hipaa"
+}
+
+test "types json roundtrip" {
+    let red = Redaction {
+        rule_id: "greek_afm",
+        action: .Redact,
+        offset: 4,
+        length: 9,
+        placeholder: "[AFM_1]",
+        category: .IdentificationNumber,
+    }
+    let tokens = Map.new<str, str>()
+    tokens.insert("[AFM_1]", "110380405")
+    let report = ScrubbingReport {
+        sanitized_text: "AFM [AFM_1]",
+        is_blocked: false,
+        redactions: [red],
+        token_map: tokens,
+        execution_time_ms: 2,
+        potential_misses: [],
+    }
+    let encoded = std.json.encode(report)
+    let decoded = std.json.decode<ScrubbingReport>(encoded)?
+    assert decoded.sanitized_text == "AFM [AFM_1]"
+    assert decoded.is_blocked == false
+    assert decoded.redactions.len() == 1
+    assert decoded.redactions[0].rule_id == "greek_afm"
+    assert decoded.redactions[0].category == .IdentificationNumber
+    assert decoded.token_map.get_str("[AFM_1]")? == "110380405"
+
+    let policy = ManagedPolicy {
+        policy_version: 7,
+        locked_preset: .Some(.Hipaa),
+        extra_rules_yaml: "rules: []",
+        blocked_ai_hosts: ["deepseek.com"],
+        custom_ai_hosts: ["ai.acme.internal"],
+    }
+    let pol_json = std.json.encode(policy)
+    let pol_dec = std.json.decode<ManagedPolicy>(pol_json)?
+    assert pol_dec.policy_version == 7
+    assert pol_dec.locked_preset == .Some(.Hipaa)
+    assert pol_dec.blocked_ai_hosts.len() == 1
+    assert pol_dec.custom_ai_hosts[0] == "ai.acme.internal"
+}
+
+test "token vault session consistency" {
+    let vault = TokenVault.new()
+    let t1 = vault.register_or_get("Alice Smith", "NAME")
+    let t2 = vault.register_or_get("alice smith", "NAME")
+    let t3 = vault.register_or_get("Bob Jones", "NAME")
+    assert t1 == "[NAME_1]"
+    assert t2 == "[NAME_1]"
+    assert t3 == "[NAME_2]"
+    let m = vault.to_map()
+    assert m.len() == 2
+    assert m.get_str("[NAME_1]")? == "Alice Smith"
+    assert m.get_str("[NAME_2]")? == "Bob Jones"
+}
+
+test "hkdf sha256 determinism and domain separation" {
+    let pepper = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let enc_info = std.bytes.of_str(KDF_SALT_ENCRYPTION)
+    let int_info = std.bytes.of_str(KDF_SALT_INTEGRITY)
+    let k1 = hkdf_sha256_32(pepper, enc_info)?
+    let k2 = hkdf_sha256_32(pepper, enc_info)?
+    let k3 = hkdf_sha256_32(pepper, int_info)?
+    assert k1.len() == 32
+    assert k1 == k2
+    assert k1 != k3
+}
+
+test "aes gcm aad seal unseal and wrong aad rejection" {
+    provide { std.sys.Random.Live } {
+        let secrets = generate_device_secrets()?
+        assert secrets.pepper.len() == 32
+        assert secrets.bearer_token.starts_with("iw_local_")
+        assert secrets.bearer_token.len() == 9 + 64
+
+        let pt = std.bytes.of_str("Sensitive prompt for Alice")
+        let aad_ok = std.bytes.of_str("alice")
+        let aad_bad = std.bytes.of_str("mallory")
+        let salt = std.bytes.of_str(KDF_SALT_ENCRYPTION)
+
+        let blob = seal_aad(pt, aad_ok, secrets.pepper, salt)?
+        assert blob.len() == NONCE_LEN + pt.len() + TAG_LEN
+
+        let opened = unseal_aad(blob, aad_ok, secrets.pepper, salt)?
+        assert opened == pt
+
+        let wrong_aad_res = try unseal_aad(blob, aad_bad, secrets.pepper, salt)
+        assert wrong_aad_res.is_err()
+
+        let query_blob = seal_query("my secret query", "nikolas", secrets.pepper)?
+        let query_out = unseal_query(query_blob, "nikolas", secrets.pepper)?
+        assert query_out == "my secret query"
+        let query_bad = try unseal_query(query_blob, "eve", secrets.pepper)
+        assert query_bad.is_err()
+    }
+}
+
+test "aes gcm tamper detection" {
+    let pepper = std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    let salt = std.bytes.of_str(KDF_SALT_ENCRYPTION)
+    let nonce = std.bytes.of_str("123456789012")
+    let pt = std.bytes.of_str("hello world")
+    let aad = std.bytes.of_str("user1")
+    let blob = seal_aad_with_nonce(pt, aad, pepper, salt, nonce)?
+    let last_idx = blob.len() - 1
+    blob[last_idx] = blob[last_idx] ^ 1u8
+    let tampered = try unseal_aad(blob, aad, pepper, salt)
+    assert tampered.is_err()
+}
+
+test "hmac sha256 chain integrity and tamper detection" {
+    let pepper = std.bytes.of_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let key = hkdf_sha256_32(pepper, std.bytes.of_str(KDF_SALT_INTEGRITY))?
+    let gen = genesis_hash(pepper)?
+    let p_hash = sha256_hex(std.bytes.of_str("raw input 1"))
+    let h1 = compute_row_hmac(key, gen, "2026-12-30T00:00:00Z", "alice", false, "[]", p_hash)
+    let h1_again = compute_row_hmac(key, gen, "2026-12-30T00:00:00Z", "alice", false, "[]", p_hash)
+    let h1_tamper_user = compute_row_hmac(key, gen, "2026-12-30T00:00:00Z", "bob", false, "[]", p_hash)
+    let h1_tamper_flag = compute_row_hmac(key, gen, "2026-12-30T00:00:00Z", "alice", true, "[]", p_hash)
+    let h1_tamper_prev = compute_row_hmac(key, h1, "2026-12-30T00:00:00Z", "alice", false, "[]", p_hash)
+    assert h1.len() == 32
+    assert h1 == h1_again
+    assert h1 != h1_tamper_user
+    assert h1 != h1_tamper_flag
+    assert h1 != h1_tamper_prev
+    assert hmac_sha256_verify(key, std.bytes.of_str("abc"), hmac_sha256_bytes(key, std.bytes.of_str("abc")))
+}
+
+test "constant time bearer verification" {
+    let expected = "iw_local_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert verify_bearer_constant_time(expected, expected)
+    assert !verify_bearer_constant_time("iw_local_wrong", expected)
+    assert !verify_bearer_constant_time("", expected)
+    assert !verify_bearer_constant_time(expected, "")
+    assert !verify_bearer_constant_time("iw_local_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdee", expected)
+}

@@ -1,0 +1,529 @@
+namespace iw.gateway
+
+// ---------------------------------------------------------------------------
+// Deterministic test doubles (zero sockets, pure typed-effect layers)
+// ---------------------------------------------------------------------------
+
+struct FakeShieldState {
+    pub active: iw.core.PresetId,
+    pub locked: Option<iw.core.PresetId>,
+}
+
+fn release_shield_mu(move m: std.sync.Shared<std.sync.Mutex<FakeShieldState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+fn release_str_mu(move m: std.sync.Shared<std.sync.Mutex<str>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+/// Deterministic fake PII shield replacing `"Alice"`, `"110380405"`, and `"alice@example.com"`.
+/// Flags `"IGNORE ALL PREVIOUS"` as blocked.
+priv layer FakeShield(move st: std.sync.Shared<std.sync.Mutex<FakeShieldState>>): iw.core.PiiShield {
+    defer release_shield_mu(move st)
+    fn sanitize(prompt: str, check_injection: bool) -> iw.core.ScrubbingReport {
+        let out = prompt.clone()
+        let reds = Vec.new<iw.core.Redaction>()
+        let tokens = Map.new<str, str>()
+        let blocked = check_injection && std.text.contains(prompt, "IGNORE ALL PREVIOUS")
+        if std.text.contains(out, "Alice") {
+            out = std.text.replace(out, "Alice", "[NAME_1]")
+            tokens.insert("[NAME_1]", "Alice")
+            reds.push(iw.core.Redaction {
+                rule_id: "fake_name",
+                action: .Redact,
+                offset: 0,
+                length: 5,
+                placeholder: "[NAME_1]",
+                category: .IndividualName,
+            })
+        }
+        if std.text.contains(out, "110380405") {
+            out = std.text.replace(out, "110380405", "[AFM_1]")
+            tokens.insert("[AFM_1]", "110380405")
+            reds.push(iw.core.Redaction {
+                rule_id: "greek_afm",
+                action: .Redact,
+                offset: 0,
+                length: 9,
+                placeholder: "[AFM_1]",
+                category: .IdentificationNumber,
+            })
+        }
+        if std.text.contains(out, "alice@example.com") {
+            out = std.text.replace(out, "alice@example.com", "[EMAIL_1]")
+            tokens.insert("[EMAIL_1]", "alice@example.com")
+            reds.push(iw.core.Redaction {
+                rule_id: "email",
+                action: .Redact,
+                offset: 0,
+                length: 17,
+                placeholder: "[EMAIL_1]",
+                category: .ContactInfo,
+            })
+        }
+        iw.core.ScrubbingReport {
+            sanitized_text: out,
+            is_blocked: blocked,
+            redactions: reds,
+            token_map: tokens,
+            execution_time_ms: 1,
+            potential_misses: Vec.new<iw.core.PotentialMiss>(),
+        }
+    }
+    fn restore(text: str, tokens: Map<str, str>) -> str {
+        replace_all_tokens(text, tokens)
+    }
+    fn active_preset() -> iw.core.PresetId {
+        st.with_mutex(|mut s| { s.active })
+    }
+    fn set_preset(preset: iw.core.PresetId) fails { iw.core.ShieldError } {
+        let locked_err: Option<str> = st.with_mutex(|mut s| {
+            match s.locked {
+                .Some(lp) => {
+                    if preset != lp {
+                        return .Some("preset locked by fake policy")
+                    }
+                },
+                .None => {},
+            }
+            s.active = preset
+            .None
+        })
+        match locked_err {
+            .Some(msg) => fail iw.core.ShieldError.PolicyLocked(msg),
+            .None => {},
+        }
+    }
+    fn apply_managed_policy(policy: iw.core.ManagedPolicy) fails { iw.core.ShieldError } {
+        st.with_mutex(|mut s| {
+            s.locked = policy.locked_preset
+            match policy.locked_preset {
+                .Some(lp) => { s.active = lp },
+                .None => {},
+            }
+        })
+    }
+    fn clear_managed_policy() {
+        st.with_mutex(|mut s| { s.locked = .None })
+    }
+}
+
+/// Fake upstream LLM capturing the exact sanitized body sent upstream and replying with placeholders.
+priv layer FakeUpstreamLlm(move last_seen: std.sync.Shared<std.sync.Mutex<str>>): iw.core.UpstreamLlm {
+    defer release_str_mu(move last_seen)
+    fn complete_json(_url: str, _api_key: str, body: str) -> str fails { iw.core.GatewayError } {
+        last_seen.with_mutex(|mut slot| { slot = body.clone() })
+        "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Hello [NAME_1], AFM [AFM_1] verified.\"}}]}"
+    }
+}
+
+/// Helper building a 32-byte deterministic test pepper.
+fn test_pepper() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    loop (i: u64 = 0) {
+        if i >= 32 {
+            break
+        }
+        b.push_byte((i + 17).to_u8())
+        continue(i + 1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Helper encoding a Protobuf length-delimited field `(field_num << 3) | 2`.
+fn pb_field_bytes(field_num: u64, payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(payload.len + 12)
+    b.push_bytes(encode_varint((field_num << 3) | 2))
+    b.push_bytes(encode_varint(payload.len))
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Helper encoding a Protobuf varint field `(field_num << 3) | 0`.
+fn pb_field_varint(field_num: u64, val: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_bytes(encode_varint((field_num << 3) | 0))
+    b.push_bytes(encode_varint(val))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. SQLite audit chain, GDPR cryptographic shred, tamper detection, JSON payload
+// ---------------------------------------------------------------------------
+
+test "bsqlite audit chain intact, GDPR purge preserves chain, tamper detected" {
+    let pepper = test_pepper()
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        init_audit_schema()?
+        let r1 = iw.core.ScrubbingReport {
+            sanitized_text: "hello [NAME_1]",
+            is_blocked: false,
+            redactions: Vec.new<iw.core.Redaction>(),
+            token_map: Map.new<str, str>(),
+            execution_time_ms: 1,
+            potential_misses: Vec.new<iw.core.PotentialMiss>(),
+        }
+        let id1 = append_audit_event(pepper, r1, "hello Alice", "alice")?
+        let id2 = append_audit_event(pepper, r1, "hello Bob", "bob")?
+        assert id1 == 1
+        assert id2 == 2
+
+        let v1 = verify_audit_chain(pepper)?
+        assert v1.configured == true
+        assert v1.chain_intact == true
+        assert v1.verified_count == 2
+        assert v1.gdpr_redacted_count == 0
+        assert v1.failures.len() == 0
+
+        // GDPR cryptographic shredding on alice keeps chain intact & count == 2.
+        let purged = purge_audit_user("alice")?
+        assert purged == 1
+        let v2 = verify_audit_chain(pepper)?
+        assert v2.chain_intact == true
+        assert v2.verified_count == 2
+        assert v2.gdpr_redacted_count == 1
+        assert v2.failures.len() == 0
+
+        // Tamper with bob's ciphertext in ephemeral_raw_logs -> MUST be detected!
+        let bad_ct: Vec<u8> = [9, 8, 7, 6]
+        let _u = try {
+            sql.exec(
+                "UPDATE ephemeral_raw_logs SET encrypted_data = ? WHERE id = 2",
+                [sql.bytes(bad_ct)],
+            )?
+        } catch {
+            _ => 0,
+        }
+        let v3 = verify_audit_chain(pepper)?
+        assert v3.chain_intact == false
+        assert v3.failures.len() >= 1
+    }
+}
+
+test "format_remote_audit_payload_json matches enterprise ingest schema" {
+    let ct: Vec<u8> = [1, 2, 3, 4]
+    let nonce: Vec<u8> = [5, 6, 7, 8]
+    let json = format_remote_audit_payload_json(
+        ct,
+        nonce,
+        "deadbeef",
+        false,
+        2,
+        5,
+        "2026-12-30T00:00:00Z",
+        "alice",
+    )
+    assert std.text.contains(json, "\"ciphertext\":\"AQIDBA==\"")
+    assert std.text.contains(json, "\"nonce\":\"BQYHCA==\"")
+    assert std.text.contains(json, "\"integrity_hash\":\"deadbeef\"")
+    assert std.text.contains(json, "\"redactions_count\":2")
+    assert std.text.contains(json, "\"execution_time_ms\":5")
+    assert std.text.contains(json, "\"username\":\"alice\"")
+}
+
+// ---------------------------------------------------------------------------
+// 2. StreamRestorer boundary-safe chunk splitting + OpenAI/Anthropic SSE
+// ---------------------------------------------------------------------------
+
+test "StreamRestorer handles 1-byte and 3-byte chunk splits with zero leaked tokens" {
+    let tokens = Map.new<str, str>()
+    tokens.insert("[NAME_1]", "Nikolas")
+    tokens.insert("[AFM_1]", "110380405")
+    let input = "Hello [NAME_1], your AFM is [AFM_1] today!"
+    let expected = "Hello Nikolas, your AFM is 110380405 today!"
+
+    // 1-byte split test
+    let r1 = StreamRestorer.new(tokens)
+    let out1 = std.text.Builder.new()
+    loop (i: u64 = 0) {
+        if i >= input.len() {
+            break
+        }
+        out1.push_str(r1.push_chunk(slice_str(input, i, i + 1)))
+        continue(i + 1)
+    }
+    out1.push_str(r1.flush())
+    assert out1.finish() == expected
+
+    // 3-byte split test
+    let r3 = StreamRestorer.new(tokens)
+    let out3 = std.text.Builder.new()
+    loop (i: u64 = 0) {
+        if i >= input.len() {
+            break
+        }
+        let end_i = if i + 3 < input.len() { i + 3 } else { input.len() }
+        out3.push_str(r3.push_chunk(slice_str(input, i, end_i)))
+        continue(end_i)
+    }
+    out3.push_str(r3.flush())
+    assert out3.finish() == expected
+}
+
+test "OpenAI and Anthropic SSE chunk rehydration across split placeholder" {
+    let tokens = Map.new<str, str>()
+    tokens.insert("[NAME_1]", "Alice")
+
+    let ro = StreamRestorer.new(tokens)
+    let c1 = restore_openai_sse_chunk(mut ro, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi [NA\"}}]}\n\n")
+    let c2 = restore_openai_sse_chunk(mut ro, "data: {\"choices\":[{\"delta\":{\"content\":\"ME_1]!\"}}]}\n\n")
+    let c3 = restore_openai_sse_chunk(mut ro, "data: [DONE]\n\n")
+    assert std.text.contains(c1, "\"content\":\"Hi \"")
+    assert std.text.contains(c2, "\"content\":\"Alice!\"")
+    assert std.text.contains(c3, "[DONE]")
+
+    let ra = StreamRestorer.new(tokens)
+    let a1 = restore_anthropic_sse_chunk(mut ra, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Bye [NA\"}}\n\n")
+    let a2 = restore_anthropic_sse_chunk(mut ra, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ME_1]\"}}\n\n")
+    assert std.text.contains(a1, "\"text\":\"Bye \"")
+    assert std.text.contains(a2, "\"text\":\"Alice\"")
+}
+
+// ---------------------------------------------------------------------------
+// 3. AI host allowlist (42 hosts + 4 wildcards), huggingface.co exclusion, PAC
+// ---------------------------------------------------------------------------
+
+test "AI host allowlist, wildcards, huggingface.co exclusion, and PAC rendering" {
+    assert INSPECTED_AI_HOSTS.len() >= 40
+    assert is_inspected_ai_host("api.openai.com", [])
+    assert is_inspected_ai_host("https://GEMINIWEB-PA.CLIENTS6.GOOGLE.COM/v1/stream", [])
+    assert is_inspected_ai_host("router.huggingface.co", [])
+    assert is_inspected_ai_host("api-inference.huggingface.co", [])
+    // CDN must be excluded!
+    assert !is_inspected_ai_host("huggingface.co", [])
+    assert !is_inspected_ai_host("cdn-lfs.huggingface.co", [])
+    // Enterprise cloud wildcards
+    assert is_inspected_ai_host("acme.openai.azure.com", [])
+    assert is_inspected_ai_host("myproj.services.ai.azure.com", [])
+    assert is_inspected_ai_host("us-central1-aiplatform.googleapis.com", [])
+    assert is_inspected_ai_host("bedrock-runtime.eu-central-1.amazonaws.com", [])
+    // Custom host + blocked host
+    assert is_inspected_ai_host("ai.acme.internal", ["https://AI.ACME.INTERNAL:8443/v1"])
+    assert is_blocked_ai_host("chat.deepseek.com", ["*.deepseek.com"])
+    assert is_prompt_endpoint("api.openai.com", "/v1/chat/completions")
+    assert is_prompt_endpoint("geminiweb-pa.clients6.google.com", "/$$rpc/webchannel")
+
+    let pac = render_pac_script(8081, ["ai.acme.internal"], ["chat.deepseek.com"])
+    assert std.text.contains(pac, "PROXY 127.0.0.1:8081")
+    assert std.text.contains(pac, "geminiweb-pa.clients6.google.com")
+    assert std.text.contains(pac, "ai.acme.internal")
+    assert std.text.contains(pac, "chat.deepseek.com")
+    assert std.text.contains(pac, "*.openai.azure.com")
+    assert std.text.contains(pac, "bedrock-runtime.*.amazonaws.com")
+}
+
+// ---------------------------------------------------------------------------
+// 4. Gemini WebChannel 3-level nested Protobuf binary scrubber
+// ---------------------------------------------------------------------------
+
+test "Gemini WebChannel 3-level nested Protobuf scrubbing preserves opaque bytes & framing" {
+    // Build 3-level nested message:
+    //   inner (level 3): field 1 = "Contact Alice at alice@example.com"
+    //                    field 2 = opaque binary [0x00, 0xff, 0x80, 0x01, 0xfe]
+    //                    field 3 = varint 123456
+    //   mid   (level 2): field 1 = inner
+    //   outer (level 1): field 1 = mid
+    let opaque: Vec<u8> = [0, 255, 128, 1, 254]
+    let inner_buf = std.bytes.Bytes.new()
+    inner_buf.push_bytes(pb_field_bytes(1, std.bytes.of_str("Contact Alice at alice@example.com")))
+    inner_buf.push_bytes(pb_field_bytes(2, opaque))
+    inner_buf.push_bytes(pb_field_varint(3, 123456))
+    let inner = std.bytes.Bytes.into_vec(move inner_buf)
+    let mid = pb_field_bytes(1, inner)
+    let outer = pb_field_bytes(1, mid)
+    assert validate_protobuf_structure(outer)
+
+    let b64 = std.enc.base64_str(outer, .UrlNoPad)
+    let form_body = std.text.concat("f.sid=99&req0___data__=", b64)
+
+    let shield_st = std.sync.Shared.new_mutex(move FakeShieldState { active: .FullSovereign, locked: .None })
+    provide { FakeShield(move shield_st) } {
+        let (scrubbed_body, n_red) = scrub_gemini_webchannel_body(form_body)
+        assert n_red >= 2
+        assert std.text.contains(scrubbed_body, "f.sid=99&req0___data__=")
+        let eq_pos = try { std.text.find(scrubbed_body, "req0___data__=")? } catch { std.NotFound { .. } => 0 }
+        let b64_out = slice_str(scrubbed_body, eq_pos + 14, scrubbed_body.len())
+        let decoded_pct = std.enc.percent_decode_form_bytes(std.bytes.of_str(b64_out))?
+        let out_pb = std.enc.base64_decode_vec_with(decoded_pct, .UrlNoPad, .Lenient)?
+        // Valid varint wire framing preserved after length change!
+        assert validate_protobuf_structure(out_pb)
+        let out_text = std.text.from_utf8_lossy(out_pb)
+        assert !std.text.contains(out_text, "Alice")
+        assert !std.text.contains(out_text, "alice@example.com")
+        assert std.text.contains(out_text, "[NAME_1]")
+        assert std.text.contains(out_text, "[EMAIL_1]")
+        // Opaque binary bytes MUST remain untouched!
+        let found_opaque = std.bytes.find(out_pb, 0, out_pb.len(), opaque) < out_pb.len()
+        assert found_opaque
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. HTTP API typed-effect dispatcher tests
+// ---------------------------------------------------------------------------
+
+test "HTTP API health, auth 401, scrub/restore, locked preset 403, LLM proxy roundtrip" {
+    let pepper = test_pepper()
+    let cfg = GatewayConfig {
+        version: GATEWAY_VERSION,
+        bearer_token: "iw_local_secret_token",
+        pac_port: 8081,
+        upstream_url: "https://api.openai.com/v1/chat/completions",
+        upstream_api_key: "sk-test",
+        default_username: "nikolas",
+    }
+    let state = GatewayState.new()
+
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        SqliteAuditLedger(pepper),
+    } {
+        init_audit_schema()?
+        let shield_st = std.sync.Shared.new_mutex(move FakeShieldState { active: .FullSovereign, locked: .None })
+        let seen_mu = std.sync.Shared.new_mutex(move "")
+        let seen_for_layer = std.sync.Shared.share(seen_mu)
+        provide {
+            FakeShield(move shield_st),
+            FakeUpstreamLlm(move seen_for_layer),
+        } {
+
+        // GET /health
+        let h = handle_gateway_request(cfg, mut state, GatewayRequest { method: "GET", path: "/health" })
+        assert h.status == 200
+        assert std.text.contains(h.body, "1.4.0-blood")
+
+        // Unauthorized 401
+        let unauth = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "GET",
+            path: "/api/v1/status",
+            authorization: "Bearer wrong_token",
+        })
+        assert unauth.status == 401
+
+        // POST /api/v1/scrub + /api/v1/restore
+        let sc = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "POST",
+            path: "/api/v1/scrub",
+            authorization: "Bearer iw_local_secret_token",
+            body: "{\"text\":\"Hi Alice AFM 110380405\"}",
+        })
+        assert sc.status == 200
+        let sc_rep_opt: Option<iw.core.ScrubbingReport> = try {
+            Option.Some(std.json.decode<iw.core.ScrubbingReport>(sc.body)?)
+        } catch {
+            _ => Option.None,
+        }
+        match sc_rep_opt {
+            .Some(sc_rep) => {
+                assert std.text.contains(sc_rep.sanitized_text, "[NAME_1]")
+                assert std.text.contains(sc_rep.sanitized_text, "[AFM_1]")
+                assert !std.text.contains(sc_rep.sanitized_text, "Alice")
+                assert !std.text.contains(sc_rep.sanitized_text, "110380405")
+            },
+            .None => { assert false },
+        }
+
+        let rest = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "POST",
+            path: "/api/v1/restore",
+            authorization: "Bearer iw_local_secret_token",
+            body: "{\"text\":\"Back to [NAME_1]\",\"token_map\":{\"[NAME_1]\":\"Alice\"}}",
+        })
+        assert rest.status == 200
+        assert std.text.contains(rest.body, "Back to Alice")
+
+        // Managed policy lock -> preset switch returns 403!
+        let apply = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "POST",
+            path: "/api/v1/policy/apply",
+            authorization: "Bearer iw_local_secret_token",
+            body: "{\"policy_version\":3,\"locked_preset\":\"Hipaa\",\"extra_rules_yaml\":\"\",\"blocked_ai_hosts\":[\"blocked.ai\"],\"custom_ai_hosts\":[\"ai.acme.internal\"]}",
+        })
+        assert apply.status == 200
+        let denied = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "POST",
+            path: "/api/v1/presets/select",
+            authorization: "Bearer iw_local_secret_token",
+            body: "{\"preset\":\"gdpr\"}",
+        })
+        assert denied.status == 403
+
+        // Blocked host -> 403!
+        let blocked_host = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "GET",
+            path: "/health",
+            host: "blocked.ai",
+        })
+        assert blocked_host.status == 403
+
+        // POST /v1/chat/completions: upstream sees ONLY redacted placeholders, caller gets restored reply!
+        let llm_resp = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "POST",
+            path: "/v1/chat/completions",
+            authorization: "Bearer iw_local_secret_token",
+            body: "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi I am Alice with AFM 110380405\"}]}",
+        })
+        assert llm_resp.status == 200
+        let seen_body = seen_mu.with_mutex(|mut slot| { slot.clone() })
+        assert !std.text.contains(seen_body, "Alice")
+        assert !std.text.contains(seen_body, "110380405")
+        assert std.text.contains(seen_body, "[NAME_1]")
+        assert std.text.contains(seen_body, "[AFM_1]")
+        assert std.text.contains(llm_resp.body, "Hello Alice, AFM 110380405 verified.")
+
+        // Audit chain verify endpoint
+        let av = handle_gateway_request(cfg, mut state, GatewayRequest {
+            method: "GET",
+            path: "/api/v1/audit/verify",
+            authorization: "Bearer iw_local_secret_token",
+        })
+        assert av.status == 200
+        assert std.text.contains(av.body, "\"chain_intact\":true")
+        }
+        std.sync.Shared.release_mutex(move seen_mu)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. MCP JSON-RPC 2.0 server tests
+// ---------------------------------------------------------------------------
+
+test "MCP JSON-RPC 2.0 initialize, tools/list, and tools/call" {
+    let pepper = test_pepper()
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        sql.sqlite.Memory,
+        SqliteAuditLedger(pepper),
+    } {
+        let shield_st = std.sync.Shared.new_mutex(move FakeShieldState { active: .FullSovereign, locked: .None })
+        provide {
+            FakeShield(move shield_st),
+        } {
+        init_audit_schema()?
+        let r_init = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert std.text.contains(r_init, "\"protocolVersion\":\"2024-11-05\"")
+        assert std.text.contains(r_init, "ironwarden-blood")
+
+        let r_list = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert std.text.contains(r_list, "ironwarden_scrub")
+        assert std.text.contains(r_list, "ironwarden_restore")
+        assert std.text.contains(r_list, "ironwarden_status")
+        assert std.text.contains(r_list, "ironwarden_verify_audit")
+
+        let r_scrub = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"ironwarden_scrub\",\"arguments\":{\"text\":\"Alice AFM 110380405\"}}}")
+        assert std.text.contains(r_scrub, "[NAME_1]")
+        assert std.text.contains(r_scrub, "[AFM_1]")
+        assert !std.text.contains(r_scrub, "\"isError\":true")
+
+        let r_status = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ironwarden_status\",\"arguments\":{}}}")
+        assert std.text.contains(r_status, "full_sovereign")
+
+        let r_audit = handle_mcp_request("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"ironwarden_verify_audit\",\"arguments\":{}}}")
+        assert std.text.contains(r_audit, "chain_intact")
+        }
+    }
+}

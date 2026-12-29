@@ -1,0 +1,449 @@
+namespace iw.warden
+
+/// Parsed custom detection rule loaded from managed enterprise `extra_rules_yaml`.
+@derive(Eq, Show)
+pub struct CustomRule {
+    pub id: str,
+    pub pattern: str,
+    pub rule_type: str,
+    pub action: iw.core.EnforcementAction,
+    pub category: iw.core.PiiCategory,
+    pub placeholder_prefix: str,
+}
+
+/// Rule-family activation matrix for each IronWarden compliance preset.
+@derive(Eq, Show, Copy)
+pub struct PresetMatrix {
+    pub secrets: bool,
+    pub cards: bool,
+    pub cvv_expiry: bool,
+    pub greek_afm: bool,
+    pub greek_amka: bool,
+    pub iban: bool,
+    pub ssn: bool,
+    pub mrn: bool,
+    pub npi: bool,
+    pub dea: bool,
+    pub email: bool,
+    pub phone: bool,
+    pub ipv4: bool,
+    pub names: bool,
+    pub custom_rules: bool,
+}
+
+/// Returns the exact detector activation matrix for the requested `PresetId`.
+pub fn preset_matrix(preset: iw.core.PresetId) -> PresetMatrix {
+    match preset {
+        .FullSovereign => PresetMatrix {
+            secrets: true,
+            cards: true,
+            cvv_expiry: true,
+            greek_afm: true,
+            greek_amka: true,
+            iban: true,
+            ssn: true,
+            mrn: true,
+            npi: true,
+            dea: true,
+            email: true,
+            phone: true,
+            ipv4: true,
+            names: true,
+            custom_rules: true,
+        },
+        .GreekEu => PresetMatrix {
+            secrets: true,
+            cards: true,
+            cvv_expiry: false,
+            greek_afm: true,
+            greek_amka: true,
+            iban: true,
+            ssn: false,
+            mrn: false,
+            npi: false,
+            dea: false,
+            email: true,
+            phone: true,
+            ipv4: true,
+            names: true,
+            custom_rules: true,
+        },
+        .Gdpr => PresetMatrix {
+            secrets: true,
+            cards: false,
+            cvv_expiry: false,
+            greek_afm: true,
+            greek_amka: true,
+            iban: true,
+            ssn: false,
+            mrn: false,
+            npi: false,
+            dea: false,
+            email: true,
+            phone: true,
+            ipv4: true,
+            names: true,
+            custom_rules: true,
+        },
+        .Hipaa => PresetMatrix {
+            secrets: true,
+            cards: false,
+            cvv_expiry: false,
+            greek_afm: false,
+            greek_amka: false,
+            iban: false,
+            ssn: true,
+            mrn: true,
+            npi: true,
+            dea: true,
+            email: true,
+            phone: true,
+            ipv4: true,
+            names: true,
+            custom_rules: true,
+        },
+        .PciDss => PresetMatrix {
+            secrets: true,
+            cards: true,
+            cvv_expiry: true,
+            greek_afm: false,
+            greek_amka: false,
+            iban: false,
+            ssn: false,
+            mrn: false,
+            npi: false,
+            dea: false,
+            email: false,
+            phone: false,
+            ipv4: false,
+            names: false,
+            custom_rules: true,
+        },
+    }
+}
+
+fn parse_action_str(s: str) -> iw.core.EnforcementAction {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "block" => .Block,
+        "mask" => .Mask,
+        "audit_only" | "auditonly" | "audit" | "log" => .AuditOnly,
+        _ => .Redact,
+    }
+}
+
+fn parse_category_str(s: str) -> iw.core.PiiCategory {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "individual_name" | "individualname" | "name" | "person" => .IndividualName,
+        "identification_number" | "identificationnumber" | "id" | "gov_id" => .IdentificationNumber,
+        "financial_data" | "financialdata" | "financial" | "card" | "iban" => .FinancialData,
+        "contact_info" | "contactinfo" | "contact" | "email" | "phone" => .ContactInfo,
+        "internal_asset" | "internalasset" | "asset" | "internal" => .InternalAsset,
+        "high_confidence_ai" | "highconfidenceai" | "secret" => .HighConfidenceAi,
+        "potential_heuristic" | "potentialheuristic" => .PotentialHeuristic,
+        "organization" | "org" => .Organization,
+        "location" | "loc" => .Location,
+        _ => .Other,
+    }
+}
+
+/// Derives the placeholder token prefix (e.g. `"ASSET"` for `InternalAsset`) for a custom rule.
+pub fn placeholder_prefix_for_category(cat: iw.core.PiiCategory, rule_id: str) -> str {
+    let up = std.text.upper(rule_id)
+    match cat {
+        .InternalAsset => "ASSET",
+        .IndividualName => "NAME",
+        .FinancialData => {
+            if std.text.find_sub_in(up, 0, up.len(), "IBAN") != .None { "IBAN" }
+            else if std.text.find_sub_in(up, 0, up.len(), "CARD") != .None { "CARD" }
+            else { "FIN" }
+        },
+        .ContactInfo => {
+            if std.text.find_sub_in(up, 0, up.len(), "EMAIL") != .None { "EMAIL" }
+            else if std.text.find_sub_in(up, 0, up.len(), "PHONE") != .None { "PHONE" }
+            else { "CONTACT" }
+        },
+        .IdentificationNumber => {
+            if std.text.find_sub_in(up, 0, up.len(), "AFM") != .None { "AFM" }
+            else if std.text.find_sub_in(up, 0, up.len(), "AMKA") != .None { "AMKA" }
+            else if std.text.find_sub_in(up, 0, up.len(), "SSN") != .None { "SSN" }
+            else if std.text.find_sub_in(up, 0, up.len(), "MRN") != .None { "MRN" }
+            else if std.text.find_sub_in(up, 0, up.len(), "NPI") != .None { "NPI" }
+            else if std.text.find_sub_in(up, 0, up.len(), "DEA") != .None { "DEA" }
+            else { "ID" }
+        },
+        .HighConfidenceAi => "SECRET",
+        .Organization => "ORG",
+        .Location => "LOC",
+        .PotentialHeuristic => "PII",
+        .Other => "TOKEN",
+    }
+}
+
+fn yaml_get_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> str {
+    match doc.get(map_id, key) {
+        .Some(val_id) => {
+            match doc.as_str(val_id) {
+                .Some(s) => s,
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
+/// Parses IronWarden's `extra_rules_yaml` (`rules:` list of maps with `id`, `pattern`, `type`,
+/// `action`, `category`, and optional `placeholder`/`prefix`) using Blood's `yaml` parser.
+pub fn parse_extra_rules_yaml(yaml_str: str) -> Vec<CustomRule> {
+    let out = Vec.new<CustomRule>()
+    if yaml_str.trim().len() == 0 {
+        return out
+    }
+    let doc = try {
+        yaml.Doc.parse(yaml_str)?
+    } catch {
+        yaml.Error { .. } => return out,
+    }
+    let root = match doc.root_id() {
+        .Some(r) => r,
+        .None => return out,
+    }
+    let rules_seq = match doc.kind(root) {
+        .Seq => root,
+        .Map => {
+            match doc.get(root, "rules") {
+                .Some(seq_id) => seq_id,
+                .None => return out,
+            }
+        },
+        _ => return out,
+    }
+    if doc.kind(rules_seq) != .Seq {
+        return out
+    }
+    let count = doc.child_count(rules_seq)
+    loop (i: u64 = 0) {
+        if i >= count { break }
+        match doc.at(rules_seq, i) {
+            .Some(item) => {
+                if doc.kind(item) == .Map {
+                    let id = yaml_get_str(doc, item, "id")
+                    let pattern = yaml_get_str(doc, item, "pattern")
+                    if pattern.len() > 0 {
+                        let rtype_raw = yaml_get_str(doc, item, "type")
+                        let rtype = if rtype_raw.len() > 0 { rtype_raw } else { "regex" }
+                        let action_str = yaml_get_str(doc, item, "action")
+                        let action = parse_action_str(action_str)
+                        let cat_str = yaml_get_str(doc, item, "category")
+                        let cat = parse_category_str(cat_str)
+                        let pfx_override = yaml_get_str(doc, item, "placeholder")
+                        let pfx_override2 = if pfx_override.len() > 0 { pfx_override } else { yaml_get_str(doc, item, "prefix") }
+                        let eff_id = if id.len() > 0 { id } else { "custom_rule_${i}" }
+                        let prefix = if pfx_override2.len() > 0 {
+                            pfx_override2
+                        } else {
+                            placeholder_prefix_for_category(cat, eff_id)
+                        }
+                        out.push(CustomRule {
+                            id: eff_id,
+                            pattern,
+                            rule_type: rtype,
+                            action,
+                            category: cat,
+                            placeholder_prefix: prefix,
+                        })
+                    }
+                }
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Validates that all custom rules in `rules` compile cleanly as regexes (when `rule_type == "regex"`).
+pub fn validate_custom_rules(rules: Vec<CustomRule>) -> () fails { iw.core.ShieldError } {
+    let n = rules.len()
+    loop (i: u64 = 0) {
+        if i >= n { return () }
+        let r = rules[i]
+        let rt = std.text.ascii_lower_str(r.rule_type)
+        if rt == "regex" || rt == "" {
+            let opts = regex.CompileOptions { unicode: true }
+            let _m = try {
+                regex.Matcher.compile(r.pattern, opts)?
+            } catch {
+                _ => fail .ConfigError("Invalid regex in custom rule '${r.id}': ${r.pattern}"),
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+fn host_matches_pattern(host: str, pattern: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    let p = std.text.ascii_lower_str(pattern.trim())
+    if p.len() == 0 { return false }
+    if h == p { return true }
+    if std.text.starts_with(p, "*.") {
+        let suffix: view str = p[1..p.len()]
+        return std.text.ends_with(h, suffix)
+    }
+    let dot_p = ".${p}"
+    std.text.ends_with(h, dot_p)
+}
+
+/// Stateful PII firewall engine holding active preset, managed enterprise policy overlay,
+/// compiled custom rules metadata, and session-consistent token vault.
+pub struct WardenEngine {
+    pub preset: iw.core.PresetId,
+    pub policy_active: bool,
+    pub policy_version: u64,
+    pub locked_preset: Option<iw.core.PresetId>,
+    pub extra_rules: Vec<CustomRule>,
+    pub extra_rules_yaml: str,
+    pub blocked_ai_hosts: Vec<str>,
+    pub custom_ai_hosts: Vec<str>,
+    pub vault: iw.core.TokenVault,
+}
+
+/// Creates a new `WardenEngine` configured with `preset`.
+pub fn WardenEngine.new(preset: iw.core.PresetId) -> WardenEngine {
+    WardenEngine {
+        preset,
+        policy_active: false,
+        policy_version: 0,
+        locked_preset: .None,
+        extra_rules: Vec.new<CustomRule>(),
+        extra_rules_yaml: "",
+        blocked_ai_hosts: Vec.new<str>(),
+        custom_ai_hosts: Vec.new<str>(),
+        vault: iw.core.TokenVault.new(),
+    }
+}
+
+/// Sanitizes `prompt` using the engine's active preset, custom rules, and session vault.
+pub fn WardenEngine.sanitize(mut eng: WardenEngine, prompt: str, check_injection: bool) -> iw.core.ScrubbingReport {
+    scan_text_with_options(prompt, eng.preset, eng.extra_rules, check_injection, mut eng.vault)
+}
+
+/// Restores placeholder tokens in `text` back to their original PII values.
+pub fn WardenEngine.restore(eng: WardenEngine, text: str, tokens: Map<str, str>) -> str {
+    let _ = eng
+    restore_prompt(text, tokens)
+}
+
+/// Switches the active preset unless locked to a different preset by managed policy.
+pub fn WardenEngine.set_preset(mut eng: WardenEngine, preset: iw.core.PresetId) -> () fails { iw.core.ShieldError } {
+    match eng.locked_preset {
+        .Some(locked) => {
+            if locked != preset {
+                fail .PolicyLocked("Preset is locked to '${iw.core.PresetId.as_str(locked)}' by managed policy")
+            }
+        },
+        .None => {},
+    }
+    eng.preset = preset
+    ()
+}
+
+/// Applies a managed enterprise policy overlay (`locked_preset`, `extra_rules_yaml`,
+/// `blocked_ai_hosts`, `custom_ai_hosts`). Rejects invalid custom rule regexes.
+pub fn WardenEngine.apply_managed_policy(mut eng: WardenEngine, policy: iw.core.ManagedPolicy) -> () fails { iw.core.ShieldError } {
+    let parsed = parse_extra_rules_yaml(policy.extra_rules_yaml)
+    validate_custom_rules(parsed)?
+    eng.policy_active = true
+    eng.policy_version = policy.policy_version
+    eng.locked_preset = policy.locked_preset
+    eng.extra_rules_yaml = policy.extra_rules_yaml.clone()
+    eng.extra_rules = parsed
+    eng.blocked_ai_hosts = policy.blocked_ai_hosts.clone()
+    eng.custom_ai_hosts = policy.custom_ai_hosts.clone()
+    match policy.locked_preset {
+        .Some(lp) => {
+            eng.preset = lp
+        },
+        .None => {},
+    }
+    ()
+}
+
+/// Clears any active managed enterprise policy overlay and unlocks preset selection.
+pub fn WardenEngine.clear_managed_policy(mut eng: WardenEngine) {
+    eng.policy_active = false
+    eng.policy_version = 0
+    eng.locked_preset = .None
+    eng.extra_rules_yaml = ""
+    eng.extra_rules = Vec.new<CustomRule>()
+    eng.blocked_ai_hosts = Vec.new<str>()
+    eng.custom_ai_hosts = Vec.new<str>()
+}
+
+/// Returns the current managed-policy status snapshot.
+pub fn WardenEngine.managed_status(eng: WardenEngine) -> iw.core.ManagedStatus {
+    iw.core.ManagedStatus {
+        active: eng.policy_active,
+        policy_version: eng.policy_version,
+        active_preset: eng.preset,
+        locked_preset: eng.locked_preset,
+        extra_rules_count: eng.extra_rules.len(),
+        blocked_ai_hosts_count: eng.blocked_ai_hosts.len(),
+    }
+}
+
+/// Returns true if `host` is denied by the active managed policy's `blocked_ai_hosts`.
+pub fn WardenEngine.is_host_blocked(eng: WardenEngine, host: str) -> bool {
+    let n = eng.blocked_ai_hosts.len()
+    loop (i: u64 = 0) {
+        if i >= n { return false }
+        if host_matches_pattern(host, eng.blocked_ai_hosts[i]) {
+            return true
+        }
+        continue(i + 1)
+    }
+}
+
+/// Service layer implementation of `iw.core.PiiShield` backed by `WardenEngine`.
+fn new_warden_state(preset: iw.core.PresetId) -> std.sync.Mutex<WardenEngine> {
+    std.sync.Mutex.new<WardenEngine>(WardenEngine.new(preset))
+}
+
+pub layer WardenShield(initial_preset: iw.core.PresetId): iw.core.PiiShield {
+    let state: std.sync.Mutex<WardenEngine> = new_warden_state(initial_preset)
+
+    fn sanitize(prompt: str, check_injection: bool) -> iw.core.ScrubbingReport {
+        state.with(|mut eng: WardenEngine| -> iw.core.ScrubbingReport {
+            eng.sanitize(prompt, check_injection)
+        })
+    }
+
+    fn restore(text: str, tokens: Map<str, str>) -> str {
+        restore_prompt(text, tokens)
+    }
+
+    fn active_preset() -> iw.core.PresetId {
+        state.with(|mut eng: WardenEngine| -> iw.core.PresetId {
+            eng.preset
+        })
+    }
+
+    fn set_preset(preset: iw.core.PresetId) fails { iw.core.ShieldError } {
+        state.with({ (mut eng: WardenEngine) -> Result<(), iw.core.ShieldError> =>
+            try { eng.set_preset(preset)?; .Ok(()) } catch { e => .Err(e) }
+        })?
+    }
+
+    fn apply_managed_policy(policy: iw.core.ManagedPolicy) fails { iw.core.ShieldError } {
+        state.with({ (mut eng: WardenEngine) -> Result<(), iw.core.ShieldError> =>
+            try { eng.apply_managed_policy(policy)?; .Ok(()) } catch { e => .Err(e) }
+        })?
+    }
+
+    fn clear_managed_policy() {
+        state.with(|mut eng: WardenEngine| -> () {
+            eng.clear_managed_policy()
+        })
+    }
+}

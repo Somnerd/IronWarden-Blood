@@ -1,0 +1,378 @@
+namespace iw.gateway
+
+/// Checks whether byte `b` can appear inside an IronWarden placeholder body (e.g. `[NAME_1]`).
+fn is_placeholder_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Substring helper over byte offsets [start, end) for ASCII/UTF-8 safe boundaries.
+pub fn slice_str(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    let b = std.text.Builder.new()
+    b.push_str_range(s, start, clamped_end - start)
+    b.finish()
+}
+
+/// Replaces all known tokens from `token_map` inside `input`.
+pub fn replace_all_tokens(input: str, token_map: Map<str, str>) -> str {
+    let keys = token_map.keys()
+    let out = input.clone()
+    loop (i: u64 = 0) {
+        if i >= keys.len() {
+            break
+        }
+        let k = keys[i].clone()
+        match token_map.lookup_str(k) {
+            .Some(v) => {
+                out = std.text.replace(out, k, v)
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// Returns true if `suffix` is a strict prefix of any key in `token_map`.
+fn is_prefix_of_token(suffix: str, token_map: Map<str, str>) -> bool {
+    let keys = token_map.keys()
+    loop (i: u64 = 0) {
+        if i >= keys.len() {
+            break
+        }
+        let k = keys[i]
+        if suffix.len() < k.len() && std.text.starts_with(k, suffix) {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+/// Returns true if `suffix` looks like an incomplete placeholder token `[UPPER_1...`.
+fn looks_like_partial_placeholder(suffix: str, max_token_len: u64) -> bool {
+    if suffix.len() == 0 || suffix.len() >= max_token_len {
+        return false
+    }
+    if std.text.byte(suffix, 0) != 91 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= suffix.len() {
+            break
+        }
+        if !is_placeholder_char(std.text.byte(suffix, i)) {
+            return false
+        }
+        continue(i + 1)
+    }
+    true
+}
+
+/// Computes the longest token key length in `token_map` (minimum 16).
+fn compute_max_token_len(token_map: Map<str, str>) -> u64 {
+    let keys = token_map.keys()
+    let max_len: u64 = 16
+    loop (i: u64 = 0) {
+        if i >= keys.len() {
+            break
+        }
+        let klen = keys[i].len()
+        if klen > max_len {
+            max_len = klen
+        }
+        continue(i + 1)
+    }
+    max_len
+}
+
+/// Boundary-safe streaming token rehydrator for arbitrary chunk splits.
+/// Holds back trailing partial `[...` placeholder prefixes up to `max_token_len`
+/// so tokens split across chunks (e.g. `"[NA"` + `"ME_1]"`) never leak or flicker.
+@derive(Show)
+pub struct StreamRestorer {
+    pub token_map: Map<str, str>,
+    pub pending: str,
+    pub max_token_len: u64,
+}
+
+/// Constructs a new `StreamRestorer` initialized with `token_map`.
+pub fn StreamRestorer.new(token_map: Map<str, str>) -> StreamRestorer {
+    let max_len = compute_max_token_len(token_map)
+    StreamRestorer {
+        token_map: token_map.clone(),
+        pending: "",
+        max_token_len: max_len,
+    }
+}
+
+/// Feeds an arbitrary chunk into the restorer and returns the safe restored prefix.
+pub fn StreamRestorer.push_chunk(mut r: StreamRestorer, chunk: str) -> str {
+    let combined = std.text.concat(r.pending, chunk)
+    let replaced = replace_all_tokens(combined, r.token_map)
+    let n = replaced.len()
+    if n == 0 {
+        r.pending = ""
+        return ""
+    }
+    let window_start = if n > r.max_token_len { n - r.max_token_len } else { 0 }
+    let bracket_pos: Option<u64> = .None
+    loop (i: u64 = n) {
+        if i <= window_start {
+            break
+        }
+        let idx = i - 1
+        let ch = std.text.byte(replaced, idx)
+        if ch == 93 {
+            break
+        }
+        if ch == 91 {
+            bracket_pos = .Some(idx)
+            break
+        }
+        continue(idx)
+    }
+    match bracket_pos {
+        .Some(pos) => {
+            let tail = slice_str(replaced, pos, n)
+            if is_prefix_of_token(tail, r.token_map) || looks_like_partial_placeholder(tail, r.max_token_len) {
+                r.pending = tail
+                slice_str(replaced, 0, pos)
+            } else {
+                r.pending = ""
+                replaced
+            }
+        },
+        .None => {
+            r.pending = ""
+            replaced
+        },
+    }
+}
+
+/// Flushes any buffered partial token tail at end-of-stream.
+pub fn StreamRestorer.flush(mut r: StreamRestorer) -> str {
+    if r.pending.len() == 0 {
+        return ""
+    }
+    let out = replace_all_tokens(r.pending, r.token_map)
+    r.pending = ""
+    out
+}
+
+/// Escapes a string as a JSON string literal (including surrounding double quotes).
+pub fn escape_json_str(s: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte(34)
+    loop (i: u64 = 0) {
+        if i >= s.len() {
+            break
+        }
+        let ch = std.text.byte(s, i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch < 32 {
+            b.push_str("\\u")
+            b.push_hex(ch.to_u64(), 4, .Lower)
+        } else if ch < 128 {
+            b.push_byte(ch)
+        } else {
+            let seq_len: u64 = if (ch & 224) == 192 { 2 }
+                else if (ch & 240) == 224 { 3 }
+                else if (ch & 248) == 240 { 4 }
+                else { 1 }
+            let end_i = if i + seq_len <= s.len() { i + seq_len } else { s.len() }
+            b.push_str_range(s, i, end_i - i)
+            continue(end_i)
+        }
+        continue(i + 1)
+    }
+    b.push_byte(34)
+    b.finish()
+}
+
+/// Rewrites the first JSON string field named `target_key` inside `json_line` using `r`.
+fn rewrite_sse_json_field(
+    json_line: str,
+    target_key: str,
+    mut r: StreamRestorer,
+) -> str {
+    let needle = std.text.concat("\"", std.text.concat(target_key, "\""))
+    let src = std.bytes.of_str(json_line)
+    let pos: u64 = try {
+        std.text.find(json_line, needle)?
+    } catch {
+        std.NotFound { .. } => { return json_line.clone() },
+    }
+    let after = pos + needle.len()
+    loop (i: u64 = after) {
+        if i >= src.len() {
+            return json_line.clone()
+        }
+        let ch = src[i]
+        if ch == 58 {
+            after = i + 1
+            break
+        }
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
+            return json_line.clone()
+        }
+        continue(i + 1)
+    }
+    loop (i: u64 = after) {
+        if i >= src.len() {
+            return json_line.clone()
+        }
+        let ch = src[i]
+        if ch == 34 {
+            after = i
+            break
+        }
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 {
+            return json_line.clone()
+        }
+        continue(i + 1)
+    }
+    let raw_end = after + 1
+    let escaped = false
+    loop (i: u64 = after + 1) {
+        if i >= src.len() {
+            return json_line.clone()
+        }
+        let ch = src[i]
+        if escaped {
+            escaped = false
+            continue(i + 1)
+        }
+        if ch == 92 {
+            escaped = true
+            continue(i + 1)
+        }
+        if ch == 34 {
+            raw_end = i + 1
+            break
+        }
+        continue(i + 1)
+    }
+    let json_at = after
+    let decoded = try {
+        std.json.get_str(src, mut json_at)?
+    } catch {
+        std.json.Bad { .. } => { return json_line.clone() },
+    }
+    let restored = r.push_chunk(decoded)
+    let out = std.text.Builder.new()
+    out.push_str_range(json_line, 0, after)
+    out.push_str(escape_json_str(restored))
+    out.push_str_range(json_line, raw_end, json_line.len() - raw_end)
+    out.finish()
+}
+
+/// Splits `s` by `sep` returning owned substrings.
+pub fn split_by_str(s: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if sep.len() == 0 {
+        out.push(s.clone())
+        return out
+    }
+    let start: u64 = 0
+    loop (cur: u64 = 0) {
+        if cur > s.len() {
+            break
+        }
+        let found: Option<u64> = try {
+            .Some(std.text.find_from(s, sep, cur)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        match found {
+            .Some(idx) => {
+                out.push(slice_str(s, start, idx))
+                start = idx + sep.len()
+                continue(start)
+            },
+            .None => {
+                out.push(slice_str(s, start, s.len()))
+                break
+            },
+        }
+    }
+    out
+}
+
+/// Rehydrates an OpenAI SSE stream chunk (`data: {...}\n\n`), preserving `data: [DONE]`.
+pub fn restore_openai_sse_chunk(mut r: StreamRestorer, chunk: str) -> str {
+    let lines = split_by_str(chunk, "\n")
+    let out = std.text.Builder.new()
+    loop (i: u64 = 0) {
+        if i >= lines.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        let line = lines[i]
+        if std.text.starts_with(line, "data:") {
+            let payload_raw = slice_str(line, 5, line.len())
+            let payload = std.text.trim(payload_raw)
+            if payload == "[DONE]" {
+                let tail = r.flush()
+                if tail.len() > 0 {
+                    out.push_str("data: {\"choices\":[{\"delta\":{\"content\":")
+                    out.push_str(escape_json_str(tail))
+                    out.push_str("}}]}\n\n")
+                }
+                out.push_str(line)
+            } else {
+                let rewritten = rewrite_sse_json_field(payload, "content", mut r)
+                out.push_str("data: ")
+                out.push_str(rewritten)
+            }
+        } else {
+            out.push_str(line)
+        }
+        continue(i + 1)
+    }
+    out.finish()
+}
+
+/// Rehydrates an Anthropic SSE stream chunk (`event: content_block_delta\ndata: {...}\n\n`).
+pub fn restore_anthropic_sse_chunk(mut r: StreamRestorer, chunk: str) -> str {
+    let lines = split_by_str(chunk, "\n")
+    let out = std.text.Builder.new()
+    loop (i: u64 = 0) {
+        if i >= lines.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(10)
+        }
+        let line = lines[i]
+        if std.text.starts_with(line, "data:") {
+            let payload_raw = slice_str(line, 5, line.len())
+            let payload = std.text.trim(payload_raw)
+            if std.text.contains(payload, "\"text_delta\"") || std.text.contains(payload, "\"text\"") {
+                let rewritten = rewrite_sse_json_field(payload, "text", mut r)
+                out.push_str("data: ")
+                out.push_str(rewritten)
+            } else {
+                out.push_str(line)
+            }
+        } else {
+            out.push_str(line)
+        }
+        continue(i + 1)
+    }
+    out.finish()
+}

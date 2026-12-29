@@ -1,0 +1,411 @@
+namespace iw.gateway
+
+/// SQLite DDL creating the two IronWarden audit tables matching Rust IronWarden's schema.
+pub const AUDIT_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS audit_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    username TEXT NOT NULL,
+    is_blocked INTEGER NOT NULL,
+    redactions_json TEXT NOT NULL,
+    payload_hash TEXT NOT NULL,
+    integrity_hash TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ephemeral_raw_logs (
+    id INTEGER PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    username TEXT NOT NULL,
+    encrypted_data BLOB NOT NULL,
+    nonce BLOB NOT NULL,
+    siem_acked INTEGER NOT NULL DEFAULT 0
+);"
+
+/// Row mapping for `audit_reports`.
+@derive(sql.Row, Show)
+pub struct AuditReportRow {
+    pub id: i64,
+    pub timestamp: str,
+    pub username: str,
+    pub is_blocked: i64,
+    pub redactions_json: str,
+    pub payload_hash: str,
+    pub integrity_hash: str,
+}
+
+/// Row mapping for `ephemeral_raw_logs`.
+@derive(sql.Row, Show)
+pub struct EphemeralRawRow {
+    pub id: i64,
+    pub timestamp: str,
+    pub username: str,
+    pub encrypted_data: Vec<u8>,
+    pub nonce: Vec<u8>,
+    pub siem_acked: i64,
+}
+
+/// JSON wire schema for `Somnerd/IronWarden-Enterprise` `POST /api/v1/managed/audit/ingest`.
+@derive(std.Json, Eq, Show)
+pub struct RemoteAuditPayload {
+    pub ciphertext: str,
+    pub nonce: str,
+    pub integrity_hash: str,
+    pub is_blocked: bool,
+    pub redactions_count: u64,
+    pub execution_time_ms: u64,
+    pub timestamp: str,
+    pub username: str,
+}
+
+/// Copies a byte subslice into an owned `Vec<u8>`.
+fn copy_bytes_range(src: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= end || start >= src.len {
+        return Vec.new<u8>()
+    }
+    let clamped_end = if end > src.len { src.len } else { end }
+    let b = std.bytes.Bytes.with_capacity(clamped_end - start)
+    loop (i: u64 = start) {
+        if i >= clamped_end {
+            break
+        }
+        b.push_byte(src[i])
+        continue(i + 1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Concatenates two byte slices into a new `Vec<u8>`.
+fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len + b.len)
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Initializes the `audit_reports` and `ephemeral_raw_logs` tables idempotently.
+pub fn init_audit_schema() needs { sql.Db } fails { iw.core.ShieldError } {
+    try {
+        sql.exec_script(AUDIT_SCHEMA_SQL)?
+    } catch {
+        _ => fail iw.core.ShieldError.StorageError("failed to initialize audit sqlite schema"),
+    }
+}
+
+/// Appends one sanitized interaction to the tamper-evident chained audit ledger.
+/// Encrypts raw input with AES-256-GCM using composite AAD = `prev_hash_hex + username`,
+/// stores `SHA-256(nonce || ciphertext)` as `payload_hash`, and chains `HMAC-SHA256`.
+pub fn append_audit_event(
+    pepper: [u8],
+    report: iw.core.ScrubbingReport,
+    raw_input: str,
+    username: str,
+) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Random } fails { iw.core.ShieldError } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let redactions_json = std.json.encode(report.redactions)
+    let is_blocked_i64: i64 = if report.is_blocked { 1 } else { 0 }
+    let hmac_key = iw.core.hkdf_sha256_32(pepper, std.bytes.of_str(iw.core.KDF_SALT_INTEGRITY))?
+    let genesis = iw.core.genesis_hash(pepper)?
+
+    let inserted_id: i64 = try {
+        sql.tx_write<i64>(|mut tx| {
+            provide { sql.InTx(tx.id()) } {
+            let prev_opt = try {
+                sql.query_opt<AuditReportRow>(
+                    "SELECT id, timestamp, username, is_blocked, redactions_json, payload_hash, integrity_hash FROM audit_reports ORDER BY id DESC LIMIT 1",
+                    [],
+                )?
+            } catch {
+                _ => fail iw.core.ShieldError.StorageError("failed to read previous audit row"),
+            }
+            let prev_hash = match prev_opt {
+                .Some(row) => iw.core.hex_decode(row.integrity_hash)?,
+                .None => genesis,
+            }
+            let prev_hash_hex = iw.core.hex_encode(prev_hash)
+            let aad_str = std.text.concat(prev_hash_hex, username)
+            let sealed = iw.core.seal_aad(
+                std.bytes.of_str(raw_input),
+                std.bytes.of_str(aad_str),
+                pepper,
+                std.bytes.of_str(iw.core.KDF_SALT_ENCRYPTION),
+            )?
+            if sealed.len() < iw.core.NONCE_LEN {
+                fail iw.core.ShieldError.CryptoError("sealed audit payload shorter than nonce")
+            }
+            let nonce = copy_bytes_range(sealed, 0, iw.core.NONCE_LEN)
+            let ciphertext = copy_bytes_range(sealed, iw.core.NONCE_LEN, sealed.len())
+            let payload_hash_hex = iw.core.sha256_hex(sealed)
+            let row_hmac = iw.core.compute_row_hmac(
+                hmac_key,
+                prev_hash,
+                ts,
+                username,
+                report.is_blocked,
+                redactions_json,
+                payload_hash_hex,
+            )
+            let integrity_hex = iw.core.hex_encode(row_hmac)
+
+            let created = try {
+                sql.returning_one<AuditReportRow>(
+                    "INSERT INTO audit_reports (timestamp, username, is_blocked, redactions_json, payload_hash, integrity_hash) VALUES (?, ?, ?, ?, ?, ?) RETURNING id, timestamp, username, is_blocked, redactions_json, payload_hash, integrity_hash",
+                    [
+                        sql.text(ts),
+                        sql.text(username),
+                        sql.int(is_blocked_i64),
+                        sql.text(redactions_json),
+                        sql.text(payload_hash_hex),
+                        sql.text(integrity_hex),
+                    ],
+                )?
+            } catch {
+                _ => fail iw.core.ShieldError.StorageError("failed to insert audit_reports row"),
+            }
+            try {
+                let _n = sql.exec(
+                    "INSERT INTO ephemeral_raw_logs (id, timestamp, username, encrypted_data, nonce, siem_acked) VALUES (?, ?, ?, ?, ?, 0)",
+                    [
+                        sql.int(created.id),
+                        sql.text(ts),
+                        sql.text(username),
+                        sql.bytes(ciphertext),
+                        sql.bytes(nonce),
+                    ],
+                )?
+            } catch {
+                _ => fail iw.core.ShieldError.StorageError("failed to insert ephemeral_raw_logs row"),
+            }
+            created.id
+            }
+        })?
+    } catch {
+        _ => fail iw.core.ShieldError.StorageError("sqlite transaction failed in append_audit_event"),
+    }
+    inserted_id
+}
+
+/// GDPR cryptographic shredding: zeroes encrypted raw logs and overwrites username
+/// with `[GDPR_PURGED]` while preserving chain row count and verification continuity.
+pub fn purge_audit_user(username: str) -> u64 needs { sql.Db } fails { iw.core.ShieldError } {
+    let empty = Vec.new<u8>()
+    let affected: i64 = try {
+        sql.tx_write<i64>(|mut tx| {
+            provide { sql.InTx(tx.id()) } {
+            let _r1 = try {
+                sql.exec(
+                    "UPDATE ephemeral_raw_logs SET username = ?, encrypted_data = ?, nonce = ? WHERE username = ?",
+                    [sql.text(iw.core.GDPR_TOMBSTONE), sql.bytes(empty), sql.bytes(empty), sql.text(username)],
+                )?
+            } catch {
+                _ => fail iw.core.ShieldError.StorageError("failed to shred ephemeral_raw_logs"),
+            }
+            try {
+                sql.exec(
+                    "UPDATE audit_reports SET username = ? WHERE username = ?",
+                    [sql.text(iw.core.GDPR_TOMBSTONE), sql.text(username)],
+                )?
+            } catch {
+                _ => fail iw.core.ShieldError.StorageError("failed to tombstone audit_reports"),
+            }
+            }
+        })?
+    } catch {
+        _ => fail iw.core.ShieldError.StorageError("sqlite transaction failed in purge_audit_user"),
+    }
+    if affected < 0 { 0 } else { affected.to_u64() }
+}
+
+/// Walks every row from genesis hash, verifying HMAC-SHA256 chaining, payload hash,
+/// raw log presence/ciphertext integrity, row contiguity, and GDPR tombstones.
+pub fn verify_audit_chain(pepper: [u8]) -> iw.core.AuditVerifyReport needs { sql.Db } fails { iw.core.ShieldError } {
+    let hmac_key = iw.core.hkdf_sha256_32(pepper, std.bytes.of_str(iw.core.KDF_SALT_INTEGRITY))?
+    let prev_hash = iw.core.genesis_hash(pepper)?
+
+    let reports = try {
+        sql.query_as<AuditReportRow>(
+            "SELECT id, timestamp, username, is_blocked, redactions_json, payload_hash, integrity_hash FROM audit_reports ORDER BY id ASC",
+            [],
+        )?
+    } catch {
+        _ => fail iw.core.ShieldError.StorageError("failed to query audit_reports"),
+    }
+
+    let failures = Vec.new<str>()
+    let verified_count: u64 = 0
+    let gdpr_redacted_count: u64 = 0
+    let expected_id: i64 = 1
+
+    loop (i: u64 = 0) {
+        if i >= reports.len() {
+            break
+        }
+        let row = reports[i]
+        if row.id != expected_id {
+            let b = std.text.Builder.new()
+            b.push_str("row gap detected: expected id=")
+            b.push_i64(expected_id)
+            b.push_str(" got id=")
+            b.push_i64(row.id)
+            failures.push(b.finish())
+        }
+        expected_id = row.id + 1
+
+        let raw_opt = try {
+            sql.query_opt<EphemeralRawRow>(
+                "SELECT id, timestamp, username, encrypted_data, nonce, siem_acked FROM ephemeral_raw_logs WHERE id = ?",
+                [sql.int(row.id)],
+            )?
+        } catch {
+            _ => fail iw.core.ShieldError.StorageError("failed to query ephemeral_raw_logs"),
+        }
+
+        if row.username == iw.core.GDPR_TOMBSTONE {
+            match raw_opt {
+                .Some(raw) => {
+                    if raw.encrypted_data.len() != 0 || raw.nonce.len() != 0 || raw.username != iw.core.GDPR_TOMBSTONE {
+                        let b = std.text.Builder.new()
+                        b.push_str("incomplete GDPR shred on row id=")
+                        b.push_i64(row.id)
+                        failures.push(b.finish())
+                    }
+                },
+                .None => {
+                    let b = std.text.Builder.new()
+                    b.push_str("missing raw tombstone row id=")
+                    b.push_i64(row.id)
+                    failures.push(b.finish())
+                },
+            }
+            let stored_opt: Option<Vec<u8>> = try {
+                .Some(iw.core.hex_decode(row.integrity_hash)?)
+            } catch {
+                _ => .None,
+            }
+            match stored_opt {
+                .Some(h) => {
+                    prev_hash = h
+                    gdpr_redacted_count = gdpr_redacted_count + 1
+                    verified_count = verified_count + 1
+                },
+                .None => {
+                    let b = std.text.Builder.new()
+                    b.push_str("invalid integrity_hash hex on GDPR row id=")
+                    b.push_i64(row.id)
+                    failures.push(b.finish())
+                },
+            }
+            continue(i + 1)
+        }
+
+        match raw_opt {
+            .Some(raw) => {
+                let combined = concat_bytes(raw.nonce, raw.encrypted_data)
+                let computed_payload_hash = iw.core.sha256_hex(combined)
+                if computed_payload_hash != row.payload_hash {
+                    let b = std.text.Builder.new()
+                    b.push_str("ciphertext payload_hash mismatch on row id=")
+                    b.push_i64(row.id)
+                    failures.push(b.finish())
+                }
+            },
+            .None => {
+                let b = std.text.Builder.new()
+                b.push_str("missing ephemeral_raw_logs row id=")
+                b.push_i64(row.id)
+                failures.push(b.finish())
+            },
+        }
+
+        let is_blocked_bool = row.is_blocked != 0
+        let expected_hmac = iw.core.compute_row_hmac(
+            hmac_key,
+            prev_hash,
+            row.timestamp,
+            row.username,
+            is_blocked_bool,
+            row.redactions_json,
+            row.payload_hash,
+        )
+        let stored_opt: Option<Vec<u8>> = try {
+            .Some(iw.core.hex_decode(row.integrity_hash)?)
+        } catch {
+            _ => .None,
+        }
+        match stored_opt {
+            .Some(stored_hash) => {
+                if stored_hash.len() != expected_hmac.len() || !std.crypto.ct_eq(stored_hash, expected_hmac) {
+                    let b = std.text.Builder.new()
+                    b.push_str("HMAC chain integrity mismatch on row id=")
+                    b.push_i64(row.id)
+                    failures.push(b.finish())
+                }
+                prev_hash = stored_hash
+                verified_count = verified_count + 1
+            },
+            .None => {
+                let b = std.text.Builder.new()
+                b.push_str("invalid integrity_hash hex on row id=")
+                b.push_i64(row.id)
+                failures.push(b.finish())
+            },
+        }
+        continue(i + 1)
+    }
+
+    let raw_count_opt = try {
+        sql.scalar_opt<i64>("SELECT COUNT(*) FROM ephemeral_raw_logs", [])?
+    } catch {
+        _ => fail iw.core.ShieldError.StorageError("failed to count ephemeral_raw_logs"),
+    }
+    let raw_count: u64 = match raw_count_opt {
+        .Some(c) => if c < 0 { 0 } else { c.to_u64() },
+        .None => 0,
+    }
+    if raw_count != reports.len() {
+        failures.push("row count mismatch between audit_reports and ephemeral_raw_logs")
+    }
+
+    iw.core.AuditVerifyReport {
+        configured: true,
+        chain_intact: failures.len() == 0,
+        verified_count,
+        gdpr_redacted_count,
+        failures,
+    }
+}
+
+/// Formats an `AuditPayload` JSON document compatible with
+/// `Somnerd/IronWarden-Enterprise` `POST /api/v1/managed/audit/ingest`.
+pub fn format_remote_audit_payload_json(
+    ciphertext: [u8],
+    nonce: [u8],
+    integrity_hash_hex: str,
+    is_blocked: bool,
+    redactions_count: u64,
+    execution_time_ms: u64,
+    timestamp: str,
+    username: str,
+) -> str {
+    let payload = RemoteAuditPayload {
+        ciphertext: std.enc.base64_str(ciphertext, .Standard),
+        nonce: std.enc.base64_str(nonce, .Standard),
+        integrity_hash: integrity_hash_hex.clone(),
+        is_blocked,
+        redactions_count,
+        execution_time_ms,
+        timestamp: timestamp.clone(),
+        username: username.clone(),
+    }
+    std.json.encode(payload)
+}
+
+/// Layer implementing `iw.core.AuditLedger` over the active `sql.Db` (`sql.sqlite.Memory` or `sql.sqlite.Open`).
+pub layer SqliteAuditLedger(pepper: Vec<u8>): iw.core.AuditLedger needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn append_event(report: iw.core.ScrubbingReport, raw_input: str, username: str) fails { iw.core.ShieldError } {
+        let _id = append_audit_event(pepper, report, raw_input, username)?
+    }
+    fn purge_user(username: str) fails { iw.core.ShieldError } {
+        let _count = purge_audit_user(username)?
+    }
+    fn verify_chain() -> iw.core.AuditVerifyReport fails { iw.core.ShieldError } {
+        verify_audit_chain(pepper)?
+    }
+}

@@ -1,0 +1,8 @@
+namespace iw.core
+
+/// Semantic version string reported by IronWarden-Blood APIs and health endpoints.
+pub const VERSION: str = "1.4.0-blood"
+
+pub fn core_version() -> str {
+    VERSION
+}
