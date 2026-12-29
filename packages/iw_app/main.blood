@@ -1,0 +1,769 @@
+namespace iw.app
+
+// ── Persistent PiiShield layer backed by a `std.hot` box ──────────────────────
+layer LiveEngineShield(box_id: u64): iw.core.PiiShield {
+    fn sanitize(prompt: str, check_injection: bool) -> iw.core.ScrubbingReport {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        let report = eng.sanitize(prompt, check_injection)
+        std.hot.box_put(box_id, move eng)
+        report
+    }
+    fn restore(text: str, tokens: Map<str, str>) -> str {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        let out = eng.restore(text, tokens)
+        std.hot.box_put(box_id, move eng)
+        out
+    }
+    fn active_preset() -> iw.core.PresetId {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        let p = eng.preset
+        std.hot.box_put(box_id, move eng)
+        p
+    }
+    fn set_preset(preset: iw.core.PresetId) fails { iw.core.ShieldError } {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        let err_opt: Option<iw.core.ShieldError> = try {
+            eng.set_preset(preset)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        std.hot.box_put(box_id, move eng)
+        match err_opt {
+            .Some(e) => fail e,
+            .None => (),
+        }
+    }
+    fn apply_managed_policy(policy: iw.core.ManagedPolicy) fails { iw.core.ShieldError } {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        let err_opt: Option<iw.core.ShieldError> = try {
+            eng.apply_managed_policy(policy)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        std.hot.box_put(box_id, move eng)
+        match err_opt {
+            .Some(e) => fail e,
+            .None => (),
+        }
+    }
+    fn clear_managed_policy() {
+        let eng = std.hot.box_take<iw.warden.WardenEngine>(box_id)
+        eng.clear_managed_policy()
+        std.hot.box_put(box_id, move eng)
+    }
+}
+
+// Standalone UpstreamLlm layer: fails cleanly when no upstream relay is configured.
+layer StandaloneUpstreamLlm: iw.core.UpstreamLlm {
+    fn complete_json(_url: str, _api_key: str, _body: str) -> str fails { iw.core.GatewayError } {
+        fail iw.core.GatewayError.UpstreamError("upstream LLM forwarding disabled in standalone mode")
+    }
+}
+
+// ── CLI helpers ───────────────────────────────────────────────────────────────
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(a)
+                i = i + 1
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    } catch {
+        _ => (),
+    }
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.len() == 0 {
+        return out
+    }
+    for part in iw.gateway.split_by_str(s, ",") {
+        let trimmed = part.trim()
+        if trimmed.len() > 0 {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+priv fn parse_u64_default(s: str, fallback: u64) -> u64 {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fallback,
+    }
+}
+
+priv fn parse_u16_default(s: str, fallback: u16) -> u16 {
+    let v = parse_u64_default(s, fallback.to_u64())
+    if v > 65535 { fallback } else { v.to_u16() }
+}
+
+pub fn parse_bind_addr(spec: str) -> (std.sys.Ipv4Addr, u16) {
+    let parts = iw.gateway.split_by_str(spec, ":")
+    if parts.len() != 2 {
+        return (std.sys.Ipv4Addr.LOCALHOST, 8080u16)
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(parts[0])?
+    } catch {
+        _ => std.sys.Ipv4Addr.LOCALHOST,
+    }
+    let port = parse_u16_default(parts[1], 8080u16)
+    (ip, port)
+}
+
+priv fn parse_preset_arg(s: str) -> iw.core.PresetId {
+    match iw.core.PresetId.from_str(s) {
+        .Some(p) => p,
+        .None => .FullSovereign,
+    }
+}
+
+// ── Benchmark structs ─────────────────────────────────────────────────────────
+@derive(std.Json, Eq, Show)
+struct BenchCaseResult {
+    pub name: str,
+    pub iterations: u64,
+    pub total_us: u64,
+    pub us_per_op: f64,
+    pub ops_per_sec: f64,
+    pub checksum: u64,
+}
+
+@derive(std.Json, Eq, Show)
+struct BenchReport {
+    pub version: str,
+    pub iterations: u64,
+    pub cases: Vec<BenchCaseResult>,
+}
+
+priv fn finish_bench(name: str, iterations: u64, elapsed_ns: u64, checksum: u64) -> BenchCaseResult {
+    let total_us = elapsed_ns / 1000
+    let iter_f = iterations.to_f64()
+    let ns_f = if elapsed_ns == 0 { 1.0 } else { elapsed_ns.to_f64() }
+    let us_per_op = (ns_f / 1000.0) / iter_f
+    let ops_per_sec = (iter_f * 1_000_000_000.0) / ns_f
+    BenchCaseResult {
+        name: name.clone(),
+        iterations,
+        total_us,
+        us_per_op,
+        ops_per_sec,
+        checksum,
+    }
+}
+
+priv fn cmd_bench(args: [str]) needs { std.sys.Clock, std.sys.Stdio } {
+    let iterations: u64 = 2000
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--iterations" && i + 1 < args.len() {
+            iterations = parse_u64_default(args[i + 1], 2000)
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    if iterations == 0 {
+        iterations = 1
+    }
+
+    let clean_prompt = "Explain how to optimize a Rust HTTP server using async epoll and connection pooling for low latency workloads."
+    let valid_afm = iw.warden.generate_valid_test_afm(11038040u64)
+    let valid_pan = iw.warden.generate_valid_test_luhn("453201511283036")
+    let pii_prompt = "Customer Nikos Papadopoulos (Νίκος Παπαδόπουλος) AFM ${valid_afm} IBAN GR1601101250000000012300695 Card ${valid_pan} SSN 123-45-6789 email nikos.papadopoulos@example.gr requested a mortgage review."
+
+    // Prebuild a minimal valid Gemini WebChannel Protobuf wire message:
+    // field 1 (string, tag 0x0A) containing PII prompt
+    let proto_buf = Vec.new<u8>()
+    let p_bytes = std.bytes.of_str(pii_prompt)
+    proto_buf.push(0x0Au8)
+    for b in iw.gateway.encode_varint(p_bytes.len()) {
+        proto_buf.push(b)
+    }
+    for b in p_bytes {
+        proto_buf.push(b)
+    }
+
+    let cases = Vec.new<BenchCaseResult>()
+
+    // (a) Clean prompt scan
+    let cs1: u64 = 0
+    let t0 = std.sys.Clock.now()
+    let k: u64 = 0
+    while k < iterations {
+        let r = iw.warden.scan_text_with_preset(clean_prompt, .FullSovereign)
+        cs1 = cs1 + r.redactions.len()
+        k = k + 1
+    }
+    let t1 = std.sys.Clock.now()
+    cases.push(finish_bench("clean_prompt_scan", iterations, t1 - t0, cs1))
+
+    // (b) Multi-entity English+Greek+AFM+IBAN+Card+SSN+Email scan & restore
+    let cs2: u64 = 0
+    let t2 = std.sys.Clock.now()
+    k = 0
+    while k < iterations {
+        let r = iw.warden.scan_text_with_preset(pii_prompt, .FullSovereign)
+        let restored = iw.warden.restore_prompt(r.sanitized_text, r.token_map)
+        cs2 = cs2 + r.redactions.len() + restored.len()
+        k = k + 1
+    }
+    let t3 = std.sys.Clock.now()
+    cases.push(finish_bench("multi_entity_pii_scan_restore", iterations, t3 - t2, cs2))
+
+    // (c) Gemini WebChannel Protobuf scrub
+    let proto_box = std.hot.box_new(iw.warden.WardenEngine.new(.FullSovereign))
+    let cs3: u64 = 0
+    let t4 = std.sys.Clock.now()
+    provide { LiveEngineShield(proto_box) } {
+        k = 0
+        while k < iterations {
+            let (out, cnt) = iw.gateway.scrub_protobuf_bytes(proto_buf, 8)
+            cs3 = cs3 + out.len() + cnt
+            k = k + 1
+        }
+    }
+    let t5 = std.sys.Clock.now()
+    let _dp = std.hot.try_box_drop<iw.warden.WardenEngine>(proto_box)
+    cases.push(finish_bench("gemini_protobuf_scrub", iterations, t5 - t4, cs3))
+
+    // (d) SSE chunk-split restore
+    let sse_map = Map.new<str, str>()
+    sse_map.insert("[AFM_1]", valid_afm.clone())
+    sse_map.insert("[SSN_2]", "123-45-6789")
+    sse_map.insert("[EMAIL_3]", "nikos@example.gr")
+    let chunks: [str; 5] = [
+        "Hello, your AFM is [AF",
+        "M_1] and SSN [S",
+        "SN_2]. We notified [EM",
+        "AIL_3] success",
+        "fully.",
+    ]
+    let cs4: u64 = 0
+    let t6 = std.sys.Clock.now()
+    k = 0
+    while k < iterations {
+        let sr = iw.gateway.StreamRestorer.new(sse_map)
+        let out_len: u64 = 0
+        for ch in chunks {
+            out_len = out_len + sr.push_chunk(ch).len()
+        }
+        out_len = out_len + sr.flush().len()
+        cs4 = cs4 + out_len
+        k = k + 1
+    }
+    let t7 = std.sys.Clock.now()
+    cases.push(finish_bench("sse_chunk_split_restore", iterations, t7 - t6, cs4))
+
+    write_line("=== IronWarden-Blood Benchmark ===")
+    for c in cases {
+        write_line("${c.name}  iters=${c.iterations}  us/op=${c.us_per_op}  ops/s=${c.ops_per_sec}  total_us=${c.total_us}")
+    }
+    write_line(std.json.encode(BenchReport {
+        version: iw.core.VERSION,
+        iterations,
+        cases,
+    }))
+}
+
+// ── Self-test ─────────────────────────────────────────────────────────────────
+priv fn cmd_self_test() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let t_start = std.sys.Clock.now()
+    let failures = Vec.new<str>()
+
+    // 1. Multi-entity English + Greek PII + AFM + AMKA + IBAN + Luhn Card + SSN + Email
+    let valid_afm = iw.warden.generate_valid_test_afm(11038040u64)
+    let valid_amka = iw.warden.generate_valid_test_amka("010190", 1234u64)
+    let valid_pan = iw.warden.generate_valid_test_luhn("453201511283036")
+    let prompt = "Client Donald J Trump (Νίκος Παπαδόπουλος) AFM ${valid_afm} AMKA ${valid_amka} IBAN GR1601101250000000012300695 Card ${valid_pan} SSN 123-45-6789 email test@example.gr"
+    let report = iw.warden.scan_text_with_preset(prompt, .FullSovereign)
+    if report.redactions.len() < 4 {
+        failures.push("expected >=4 redactions on multi-entity PII prompt, got ${report.redactions.len()}")
+    }
+    if report.sanitized_text.contains(valid_afm) {
+        failures.push("valid Greek AFM leaked in sanitized text")
+    }
+    if report.sanitized_text.contains("123-45-6789") {
+        failures.push("SSN leaked in sanitized text")
+    }
+    let restored = iw.warden.restore_prompt(report.sanitized_text, report.token_map)
+    if !restored.contains(valid_afm) || !restored.contains("123-45-6789") {
+        failures.push("restore_prompt failed to round-trip AFM/SSN")
+    }
+
+    // 2. Protobuf scrub + wire validity
+    let pbuf = Vec.new<u8>()
+    let pb_str = "SSN 123-45-6789"
+    pbuf.push(0x0Au8)
+    for b in iw.gateway.encode_varint(pb_str.len()) { pbuf.push(b) }
+    for b in std.bytes.of_str(pb_str) { pbuf.push(b) }
+    let eng_box = std.hot.box_new(iw.warden.WardenEngine.new(.FullSovereign))
+    provide { LiveEngineShield(eng_box) } {
+        let (scrubbed_pb, pb_count) = iw.gateway.scrub_protobuf_bytes(pbuf, 8)
+        if pb_count == 0 {
+            failures.push("protobuf scrub detected 0 redactions")
+        }
+        if !iw.gateway.validate_protobuf_structure(scrubbed_pb) {
+            failures.push("scrubbed protobuf wire structure invalid")
+        }
+    }
+    let _d1 = std.hot.try_box_drop<iw.warden.WardenEngine>(eng_box)
+
+    // 3. SSE StreamRestorer split-token restoration
+    let tmap = Map.new<str, str>()
+    tmap.insert("[SSN_1]", "123-45-6789")
+    let sr = iw.gateway.StreamRestorer.new(tmap)
+    let sse_out = sr.push_chunk("SSN is [S")
+    sse_out.push(sr.push_chunk("SN_1]!"))
+    sse_out.push(sr.flush())
+    if sse_out != "SSN is 123-45-6789!" {
+        failures.push("SSE chunk-split restore mismatch: ${sse_out}")
+    }
+
+    // 4. SQLite HMAC audit chain + GDPR purge + tamper detection
+    try {
+        let secrets = iw.core.generate_device_secrets()?
+        provide { sql.sqlite.Memory } {
+            iw.gateway.init_audit_schema()?
+            let _id1 = iw.gateway.append_audit_event(secrets.pepper, report, prompt, "alice")?
+            let _id2 = iw.gateway.append_audit_event(secrets.pepper, report, prompt, "bob")?
+            let v1 = iw.gateway.verify_audit_chain(secrets.pepper)?
+            if !v1.chain_intact || v1.verified_count != 2 {
+                failures.push("initial audit chain verification failed")
+            }
+            let purged = iw.gateway.purge_audit_user("alice")?
+            if purged == 0 {
+                failures.push("gdpr purge affected 0 rows")
+            }
+            let v2 = iw.gateway.verify_audit_chain(secrets.pepper)?
+            if !v2.chain_intact || v2.gdpr_redacted_count < 1 {
+                failures.push("post-purge audit chain verification failed")
+            }
+            let _u = sql.exec("UPDATE audit_reports SET redactions_json = '[]' WHERE id = 2", [])?
+            let v3 = iw.gateway.verify_audit_chain(secrets.pepper)?
+            if v3.chain_intact {
+                failures.push("tampered audit row was NOT detected")
+            }
+        }
+    } catch {
+        iw.core.ShieldError.AuditError(m) => failures.push("audit error: ${m}"),
+        iw.core.ShieldError.StorageError(m) => failures.push("storage error: ${m}"),
+        _ => failures.push("audit self-test error"),
+    }
+
+    let elapsed_us = (std.sys.Clock.now() - t_start) / 1000
+    if failures.len() > 0 {
+        write_line("SELF-TEST FAILED (${elapsed_us} us):")
+        for f in failures {
+            write_line("  - ${f}")
+        }
+    } else {
+        write_line("SELF-TEST PASSED: pii_redactions=${report.redactions.len()} protobuf=ok sse=ok audit_hmac=ok gdpr_shred=ok tamper_detect=ok elapsed_us=${elapsed_us}")
+    }
+}
+
+// ── Scrub CLI ─────────────────────────────────────────────────────────────────
+priv fn cmd_scrub(args: [str]) needs { std.sys.Stdio } {
+    let preset = iw.core.PresetId.FullSovereign
+    let text_parts = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--preset" && i + 1 < args.len() {
+            preset = parse_preset_arg(args[i + 1])
+            i = i + 2
+        } else {
+            text_parts.push(args[i].clone())
+            i = i + 1
+        }
+    }
+    let text = ""
+    let j: u64 = 0
+    while j < text_parts.len() {
+        if j > 0 { text.push(" ") }
+        text.push(text_parts[j])
+        j = j + 1
+    }
+    let report = iw.warden.scan_text_with_preset(text, preset)
+    write_line(std.json.encode(report))
+}
+
+// ── PAC CLI ───────────────────────────────────────────────────────────────────
+priv fn cmd_pac(args: [str]) needs { std.sys.Stdio } {
+    let port: u64 = 8081
+    let custom = Vec.new<str>()
+    let blocked = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--port" && i + 1 < args.len() {
+            port = parse_u64_default(args[i + 1], 8081)
+            i = i + 2
+        } else if args[i] == "--custom" && i + 1 < args.len() {
+            custom = split_csv(args[i + 1])
+            i = i + 2
+        } else if args[i] == "--blocked" && i + 1 < args.len() {
+            blocked = split_csv(args[i + 1])
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    write_line(iw.gateway.render_pac_script(port, custom, blocked))
+}
+
+// ── Audit verification CLI ────────────────────────────────────────────────────
+priv fn cmd_verify_audit(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_path = "audit.db"
+    let pepper_hex = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--pepper-hex" && i + 1 < args.len() {
+            pepper_hex = args[i + 1].clone()
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    let pepper = try {
+        iw.core.hex_decode(pepper_hex)?
+    } catch {
+        iw.core.ShieldError.CryptoError(m) => {
+            let esc = iw.gateway.escape_json_str(m)
+            write_line("{\"configured\":false,\"chain_intact\":false,\"error\":\"${esc}\"}")
+            return ()
+        },
+        _ => {
+            write_line("{\"configured\":false,\"chain_intact\":false,\"error\":\"invalid pepper hex\"}")
+            return ()
+        },
+    }
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let report = iw.gateway.verify_audit_chain(pepper)?
+            write_line(std.json.encode(report))
+        }
+    } catch {
+        iw.core.ShieldError.AuditError(m) => {
+            let esc = iw.gateway.escape_json_str(m)
+            write_line("{\"configured\":true,\"chain_intact\":false,\"error\":\"${esc}\"}")
+        },
+        iw.core.ShieldError.StorageError(m) => {
+            let esc = iw.gateway.escape_json_str(m)
+            write_line("{\"configured\":true,\"chain_intact\":false,\"error\":\"${esc}\"}")
+        },
+        _ => write_line("{\"configured\":true,\"chain_intact\":false,\"error\":\"audit verification failed\"}"),
+    }
+}
+
+// ── MCP stdio server ──────────────────────────────────────────────────────────
+priv fn cmd_mcp(args: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let preset = iw.core.PresetId.FullSovereign
+    let db_path = "audit.db"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--preset" && i + 1 < args.len() {
+            preset = parse_preset_arg(args[i + 1])
+            i = i + 2
+        } else if args[i] == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    let secrets = try {
+        iw.core.generate_device_secrets()?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("ironwarden-blood mcp secret init failed")
+            return ()
+        },
+    }
+    let engine_box = std.hot.box_new(iw.warden.WardenEngine.new(preset))
+    defer {
+        let _d = std.hot.try_box_drop<iw.warden.WardenEngine>(engine_box)
+    }
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            iw.gateway.init_audit_schema()?
+            provide { LiveEngineShield(engine_box), iw.gateway.SqliteAuditLedger(secrets.pepper) } {
+                let acc = ""
+                let chunk = std.bytes.Bytes.with_capacity(4096)
+                while true {
+                    chunk.clear()
+                    let n = std.sys.Stdio.read_in(mut chunk)?
+                    if n == 0 {
+                        let tail = acc.trim()
+                        if tail.len() > 0 {
+                            write_line(iw.gateway.handle_mcp_request(tail))
+                        }
+                        break
+                    }
+                    acc.push(std.text.from_utf8_lossy(chunk.view_of()))
+                    let lines = iw.gateway.split_by_str(acc, "\n")
+                    if lines.len() > 1 {
+                        let idx: u64 = 0
+                        while idx + 1 < lines.len() {
+                            let ln = lines[idx].trim()
+                            if ln.len() > 0 {
+                                write_line(iw.gateway.handle_mcp_request(ln))
+                            }
+                            idx = idx + 1
+                        }
+                        acc = lines[lines.len() - 1].clone()
+                    }
+                }
+            }
+        }
+    } catch {
+        _ => std.sys.Stdio.eprintln("ironwarden-blood mcp error"),
+    }
+}
+
+priv fn span_bytes(raw: [u8], sp: std.bytes.Span) -> [u8] from { raw } {
+    let start = sp.off.to_u64()
+    let end = start + sp.len.to_u64()
+    raw[start..end]
+}
+
+// ── HTTP Server (`serve`) ─────────────────────────────────────────────────────
+priv fn handle_client(
+    move fd: std.os.Fd,
+    cfg: iw.gateway.GatewayConfig,
+    mut state: iw.gateway.GatewayState,
+) needs { std.sys.Net, iw.core.PiiShield, iw.core.AuditLedger, iw.core.UpstreamLlm } {
+    let rx = std.bytes.Bytes.with_capacity(8192)
+    let tmp = std.bytes.Bytes.with_capacity(4096)
+    let last_scan: u64 = 0
+    let max_body: u64 = 2 * 1024 * 1024
+    let responded = false
+
+    while !responded {
+        match http.next_request(rx.view_of(), mut last_scan, max_body) {
+            .Whole { req } => {
+                let raw = rx.view_of()
+                let method = http.method_name(req.head.method)
+                let path = http.path(raw, req.head)
+                let host = try {
+                    let sp = http.header(raw, req.head, "host")?
+                    std.text.from_utf8_lossy(span_bytes(raw, sp))
+                } catch {
+                    _ => "",
+                }
+                let auth = try {
+                    let sp = http.header(raw, req.head, "authorization")?
+                    std.text.from_utf8_lossy(span_bytes(raw, sp))
+                } catch {
+                    _ => "",
+                }
+                let body = std.text.from_utf8_lossy(span_bytes(raw, req.body))
+                let gw_req = iw.gateway.GatewayRequest {
+                    method,
+                    path,
+                    host,
+                    authorization: auth,
+                    body,
+                }
+                let resp = iw.gateway.handle_gateway_request(cfg, mut state, gw_req)
+                let resp_bytes = std.bytes.of_str(resp.body)
+                let tx = std.bytes.Bytes.with_capacity(resp_bytes.len() + 256)
+                http.write_bytes_response(
+                    mut tx,
+                    resp.status,
+                    resp.content_type,
+                    resp_bytes,
+                    std.bytes.of_str(""),
+                    true,
+                )
+                try {
+                    std.sys.Net.send(fd, tx.view_of())?
+                } catch {
+                    _ => (),
+                }
+                responded = true
+            },
+            .Refused { status, at: _ } => {
+                let body_bytes = std.bytes.of_str("{\"error\":\"bad request\",\"code\":\"bad_request\"}")
+                let tx = std.bytes.Bytes.with_capacity(256)
+                http.write_bytes_response(
+                    mut tx,
+                    status,
+                    "application/json",
+                    body_bytes,
+                    std.bytes.of_str(""),
+                    true,
+                )
+                try {
+                    std.sys.Net.send(fd, tx.view_of())?
+                } catch {
+                    _ => (),
+                }
+                responded = true
+            },
+            .More => {
+                tmp.clear()
+                let got = try {
+                    std.sys.Net.recv_upto(fd, mut tmp, 4096)?
+                } catch {
+                    _ => 0,
+                }
+                if got == 0 {
+                    break
+                }
+                rx.push_bytes(tmp.view_of())
+                if rx.len() > max_body + 65536 {
+                    break
+                }
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn cmd_serve(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let bind = "127.0.0.1:8080"
+    let preset = iw.core.PresetId.FullSovereign
+    let db_path = "audit.db"
+    let pac_port: u64 = 8081
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--bind" && i + 1 < args.len() {
+            bind = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--preset" && i + 1 < args.len() {
+            preset = parse_preset_arg(args[i + 1])
+            i = i + 2
+        } else if args[i] == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--pac-port" && i + 1 < args.len() {
+            pac_port = parse_u64_default(args[i + 1], 8081)
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+
+    let secrets = try {
+        iw.core.generate_device_secrets()?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("failed to generate secrets")
+            return ()
+        },
+    }
+    let bearer_token = match std.sys.Env.var("IRONWARDEN_BEARER_TOKEN") {
+        .Some(t) => if t.len() > 0 { t } else { secrets.bearer_token },
+        .None => secrets.bearer_token,
+    }
+    let pepper = match std.sys.Env.var("IRONWARDEN_AUDIT_PEPPER_HEX") {
+        .Some(hex) => {
+            try { iw.core.hex_decode(hex)? } catch { _ => secrets.pepper }
+        },
+        .None => secrets.pepper,
+    }
+
+    let (ip, port) = parse_bind_addr(bind)
+    let listener = try {
+        std.sys.Net.listen(
+            std.sys.SocketAddr.v4(ip, port),
+            std.sys.ListenOptions { backlog: 128 },
+        )?
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("failed to listen on ${bind}")
+            return ()
+        },
+    }
+    let bound_port = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => port,
+    }
+    let actual_bind = "${ip.text()}:${bound_port}"
+    write_line("ironwarden-blood listening on http://${actual_bind} preset=${preset.as_str()} db=${db_path}")
+    write_line("IRONWARDEN_BEARER_TOKEN=${bearer_token}")
+    write_line("IRONWARDEN_AUDIT_PEPPER_HEX=${iw.core.hex_encode(pepper)}")
+
+    let cfg = iw.gateway.GatewayConfig {
+        version: iw.core.VERSION,
+        bearer_token,
+        pac_port,
+        upstream_url: "",
+        upstream_api_key: "",
+        default_username: "local",
+    }
+    let state = iw.gateway.GatewayState.new()
+    let engine_box = std.hot.box_new(iw.warden.WardenEngine.new(preset))
+    defer {
+        let _d = std.hot.try_box_drop<iw.warden.WardenEngine>(engine_box)
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            iw.gateway.init_audit_schema()?
+            provide { LiveEngineShield(engine_box), iw.gateway.SqliteAuditLedger(pepper), StandaloneUpstreamLlm } {
+                while true {
+                    let client = std.sys.Net.accept(listener)?
+                    handle_client(move client, cfg, mut state)
+                }
+            }
+        }
+    } catch {
+        _ => std.sys.Stdio.eprintln("server stopped"),
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_line("ironwarden-blood ${iw.core.VERSION}")
+    write_line("Usage:")
+    write_line("  ironwarden-blood serve [--bind 127.0.0.1:8080] [--preset full_sovereign] [--db audit.db] [--pac-port 8081]")
+    write_line("  ironwarden-blood mcp [--preset full_sovereign] [--db audit.db]")
+    write_line("  ironwarden-blood scrub [--preset full_sovereign] <text>")
+    write_line("  ironwarden-blood pac [--port 8081] [--custom host1,host2] [--blocked host3]")
+    write_line("  ironwarden-blood verify-audit --db <audit.db> --pepper-hex <hex>")
+    write_line("  ironwarden-blood self-test")
+    write_line("  ironwarden-blood bench [--iterations 2000]")
+}
+
+pub fn main() -> () {
+    provide { std.sys.Host } {
+        let args = collect_args()
+        if args.len() < 1 {
+            print_usage()
+            return ()
+        }
+        match args[0] {
+            "serve" => cmd_serve(args),
+            "mcp" => cmd_mcp(args),
+            "scrub" => cmd_scrub(args),
+            "pac" => cmd_pac(args),
+            "verify-audit" => cmd_verify_audit(args),
+            "self-test" => cmd_self_test(),
+            "bench" => cmd_bench(args),
+            "--version" => write_line("ironwarden-blood ${iw.core.VERSION}"),
+            "-V" => write_line("ironwarden-blood ${iw.core.VERSION}"),
+            _ => print_usage(),
+        }
+    }
+}

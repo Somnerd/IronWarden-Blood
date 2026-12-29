@@ -1,0 +1,214 @@
+namespace iw.core
+
+/// Classification of detected PII or sensitive entities.
+@derive(std.Json, Eq, Show, Copy)
+pub enum PiiCategory {
+    IndividualName,
+    IdentificationNumber,
+    FinancialData,
+    ContactInfo,
+    InternalAsset,
+    HighConfidenceAi,
+    PotentialHeuristic,
+    Organization,
+    Location,
+    Other,
+}
+
+pub fn PiiCategory.as_str(c: PiiCategory) -> str {
+    match c {
+        .IndividualName => "individual_name",
+        .IdentificationNumber => "identification_number",
+        .FinancialData => "financial_data",
+        .ContactInfo => "contact_info",
+        .InternalAsset => "internal_asset",
+        .HighConfidenceAi => "high_confidence_ai",
+        .PotentialHeuristic => "potential_heuristic",
+        .Organization => "organization",
+        .Location => "location",
+        .Other => "other",
+    }
+}
+
+/// Action taken by the firewall when a rule matches.
+@derive(std.Json, Eq, Show, Copy)
+pub enum EnforcementAction {
+    Block,
+    Redact,
+    Mask,
+    AuditOnly,
+}
+
+pub fn EnforcementAction.as_str(a: EnforcementAction) -> str {
+    match a {
+        .Block => "block",
+        .Redact => "redact",
+        .Mask => "mask",
+        .AuditOnly => "audit_only",
+    }
+}
+
+/// Built-in compliance scanning presets.
+@derive(std.Json, Eq, Show, Copy)
+pub enum PresetId {
+    FullSovereign,
+    GreekEu,
+    Gdpr,
+    Hipaa,
+    PciDss,
+}
+
+pub fn PresetId.as_str(p: PresetId) -> str {
+    match p {
+        .FullSovereign => "full_sovereign",
+        .GreekEu => "greek_eu",
+        .Gdpr => "gdpr",
+        .Hipaa => "hipaa",
+        .PciDss => "pci_dss",
+    }
+}
+
+pub fn PresetId.from_str(s: str) -> Option<PresetId> {
+    let low = std.text.ascii_lower_str(s.trim())
+    match low {
+        "full_sovereign" => .Some(.FullSovereign),
+        "fullsovereign" => .Some(.FullSovereign),
+        "greek_eu" => .Some(.GreekEu),
+        "greekeu" => .Some(.GreekEu),
+        "gdpr" => .Some(.Gdpr),
+        "hipaa" => .Some(.Hipaa),
+        "pci_dss" => .Some(.PciDss),
+        "pcidss" => .Some(.PciDss),
+        "pci" => .Some(.PciDss),
+        _ => .None,
+    }
+}
+
+/// A single redaction or block event recorded during scanning.
+@derive(std.Json, Eq, Show)
+pub struct Redaction {
+    pub rule_id: str,
+    pub action: EnforcementAction,
+    pub offset: u64,
+    pub length: u64,
+    pub placeholder: str,
+    pub category: PiiCategory,
+}
+
+/// A heuristic finding flagged as a potential miss for review.
+@derive(std.Json, Eq, Show)
+pub struct PotentialMiss {
+    pub text: str,
+    pub label: str,
+    pub offset: u64,
+}
+
+/// Full output returned by `PiiShield.sanitize`.
+@derive(std.Json, Eq, Show)
+pub struct ScrubbingReport {
+    pub sanitized_text: str,
+    pub is_blocked: bool,
+    pub redactions: Vec<Redaction>,
+    pub token_map: Map<str, str>,
+    pub execution_time_ms: u64,
+    pub potential_misses: Vec<PotentialMiss>,
+}
+
+/// Cryptographic audit chain verification summary.
+@derive(std.Json, Eq, Show)
+pub struct AuditVerifyReport {
+    pub configured: bool,
+    pub chain_intact: bool,
+    pub verified_count: u64,
+    pub gdpr_redacted_count: u64,
+    pub failures: Vec<str>,
+}
+
+/// Enterprise-pushed managed policy overlay.
+@derive(std.Json, Eq, Show)
+pub struct ManagedPolicy {
+    pub policy_version: u64 = 0,
+    pub locked_preset: Option<PresetId> = .None,
+    pub extra_rules_yaml: str = "",
+    pub blocked_ai_hosts: Vec<str> = [],
+    pub custom_ai_hosts: Vec<str> = [],
+}
+
+/// Active managed-policy status returned by status endpoints.
+@derive(std.Json, Eq, Show, Copy)
+pub struct ManagedStatus {
+    pub active: bool = false,
+    pub policy_version: u64 = 0,
+    pub active_preset: PresetId = .FullSovereign,
+    pub locked_preset: Option<PresetId> = .None,
+    pub extra_rules_count: u64 = 0,
+    pub blocked_ai_hosts_count: u64 = 0,
+}
+
+/// Errors produced by shield scanning, policy enforcement, crypto, and audit storage.
+@derive(Eq, Show)
+pub enum ShieldError {
+    PiiViolation(str),
+    ConfigError(str),
+    PolicyLocked(str),
+    AuditError(str),
+    CryptoError(str),
+    StorageError(str),
+    Unauthorized(str),
+    InternalError(str),
+}
+
+/// Errors produced by HTTP/proxy gateway and upstream LLM forwarding.
+@derive(Eq, Show)
+pub enum GatewayError {
+    UpstreamError(str),
+    Timeout(str),
+    BadRequest(str),
+    HostBlocked(str),
+    Unauthorized(str),
+    InternalError(str),
+}
+
+/// Bidirectional session vault mapping raw PII values to stable placeholder tokens.
+///
+/// Lookup keys are lowercased ASCII-folded strings so repeated occurrences of the same
+/// entity within a session reuse the same token (for example, `[NAME_1]`).
+@derive(Show)
+pub struct TokenVault {
+    pub pii_to_token: Map<str, str>,
+    pub token_to_pii: Map<str, str>,
+    pub next_id: u64 = 1,
+}
+
+pub fn TokenVault.new() -> TokenVault {
+    TokenVault {
+        pii_to_token: Map.new<str, str>(),
+        token_to_pii: Map.new<str, str>(),
+        next_id: 1,
+    }
+}
+
+/// Registers `raw` under `prefix` (e.g. `"NAME"` -> `"[NAME_1]"`) or returns the existing token.
+pub fn TokenVault.register_or_get(mut v: TokenVault, raw: str, prefix: str) -> str {
+    let key = std.text.ascii_lower_str(raw.trim())
+    match v.pii_to_token.get_view_str(key) {
+        .Some(existing) => "$existing",
+        .None => {
+            let id = v.next_id
+            v.next_id = id + 1
+            let token = "[${prefix}_${id}]"
+            v.pii_to_token.insert(key, token.clone())
+            v.token_to_pii.insert(token.clone(), raw.clone())
+            token
+        }
+    }
+}
+
+/// Returns a cloned `token -> raw_pii` map suitable for `ScrubbingReport.token_map` and restore.
+pub fn TokenVault.to_map(v: TokenVault) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    v.token_to_pii.for_each { k, val =>
+        out.insert(k.clone(), val.clone())
+    }
+    out
+}

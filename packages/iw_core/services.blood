@@ -1,0 +1,23 @@
+namespace iw.core
+
+/// Service interface for PII scanning, restoration, preset selection, and managed policy overlay.
+pub service PiiShield {
+    fn sanitize(prompt: str, check_injection: bool) -> ScrubbingReport;
+    fn restore(text: str, tokens: Map<str, str>) -> str;
+    fn active_preset() -> PresetId;
+    fn set_preset(preset: PresetId) fails { ShieldError };
+    fn apply_managed_policy(policy: ManagedPolicy) fails { ShieldError };
+    fn clear_managed_policy();
+}
+
+/// Service interface for tamper-evident audit logging and GDPR cryptographic shredding.
+pub service AuditLedger {
+    fn append_event(report: ScrubbingReport, raw_input: str, username: str) fails { ShieldError };
+    fn purge_user(username: str) fails { ShieldError };
+    fn verify_chain() -> AuditVerifyReport fails { ShieldError };
+}
+
+/// Service interface for forwarding sanitized JSON requests to an upstream LLM endpoint.
+pub service UpstreamLlm {
+    fn complete_json(url: str, api_key: str, body: str) -> str fails { GatewayError };
+}

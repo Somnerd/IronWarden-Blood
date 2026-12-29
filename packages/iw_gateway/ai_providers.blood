@@ -1,0 +1,911 @@
+namespace iw.gateway
+
+/// Explicit allowlist of 42 inspected AI API & web endpoints.
+/// Intentionally EXCLUDES bare `huggingface.co` so large model CDN downloads bypass inspection.
+pub const INSPECTED_AI_HOSTS: [str; 42] = [
+    "api.openai.com",
+    "chatgpt.com",
+    "chat.openai.com",
+    "api.anthropic.com",
+    "claude.ai",
+    "generativelanguage.googleapis.com",
+    "gemini.google.com",
+    "geminiweb-pa.clients6.google.com",
+    "aistudio.google.com",
+    "notebooklm.google.com",
+    "alkalimakersuite-pa.clients6.google.com",
+    "api.x.ai",
+    "grok.com",
+    "api.perplexity.ai",
+    "www.perplexity.ai",
+    "perplexity.ai",
+    "api.deepseek.com",
+    "chat.deepseek.com",
+    "api.mistral.ai",
+    "chat.mistral.ai",
+    "codestral.mistral.ai",
+    "copilot.microsoft.com",
+    "api.githubcopilot.com",
+    "poe.com",
+    "api.poe.com",
+    "chat.qwen.ai",
+    "openrouter.ai",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.together.ai",
+    "api.fireworks.ai",
+    "api.cohere.ai",
+    "api.cohere.com",
+    "router.huggingface.co",
+    "api-inference.huggingface.co",
+    "api.cerebras.ai",
+    "api.sambanova.ai",
+    "api.novita.ai",
+    "api.replicate.com",
+    "api.moonshot.cn",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+]
+
+/// The 4 enterprise cloud AI host wildcard patterns supported for inspection and PAC routing.
+pub const ENTERPRISE_AI_WILDCARDS: [str; 4] = [
+    "*.openai.azure.com",
+    "*.services.ai.azure.com",
+    "*-aiplatform.googleapis.com",
+    "bedrock-runtime.*.amazonaws.com",
+]
+
+/// Returns true if byte `b` is valid inside a normalized DNS hostname (`a-z`, `0-9`, `-`, `.`).
+fn is_hostname_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+/// Normalizes a user- or policy-supplied hostname (strips scheme, path, query, port, whitespace).
+/// Returns `.None` if empty or containing invalid hostname characters.
+pub fn normalize_custom_host(raw: str) -> Option<str> {
+    let s = std.text.trim(raw)
+    if s.len() == 0 {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(s)
+    let after_scheme = if std.text.starts_with(lower, "https://") {
+        slice_str(lower, 8, lower.len())
+    } else if std.text.starts_with(lower, "http://") {
+        slice_str(lower, 7, lower.len())
+    } else {
+        lower
+    }
+    // Truncate at first '/', '?', '#', or ':'.
+    let end = after_scheme.len()
+    loop (i: u64 = 0) {
+        if i >= after_scheme.len() {
+            break
+        }
+        let ch = std.text.byte(after_scheme, i)
+        if ch == 47 || ch == 63 || ch == 35 || ch == 58 {
+            end = i
+            break
+        }
+        continue(i + 1)
+    }
+    let trimmed = slice_str(after_scheme, 0, end)
+    // Strip leading/trailing dots.
+    let lo: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= trimmed.len() || std.text.byte(trimmed, i) != 46 {
+            lo = i
+            break
+        }
+        continue(i + 1)
+    }
+    let hi: u64 = trimmed.len()
+    loop (i: u64 = trimmed.len()) {
+        if i <= lo || std.text.byte(trimmed, i - 1) != 46 {
+            hi = i
+            break
+        }
+        continue(i - 1)
+    }
+    let host = slice_str(trimmed, lo, hi)
+    if host.len() == 0 {
+        return .None
+    }
+    // Reject bare wildcard-only or invalid chars.
+    loop (i: u64 = 0) {
+        if i >= host.len() {
+            break
+        }
+        let ch = std.text.byte(host, i)
+        if !is_hostname_byte(ch) {
+            return .None
+        }
+        continue(i + 1)
+    }
+    .Some(host)
+}
+
+/// Checks if `host` matches one of the 4 enterprise cloud AI wildcard patterns.
+pub fn matches_enterprise_wildcard(host: str) -> bool {
+    if std.text.ends_with(host, ".openai.azure.com") && host.len() > 17 {
+        return true
+    }
+    if std.text.ends_with(host, ".services.ai.azure.com") && host.len() > 22 {
+        return true
+    }
+    if std.text.ends_with(host, "-aiplatform.googleapis.com") && host.len() > 26 {
+        return true
+    }
+    if std.text.starts_with(host, "bedrock-runtime.") && std.text.ends_with(host, ".amazonaws.com") && host.len() > 30 {
+        return true
+    }
+    false
+}
+
+/// Returns true if `host` matches a host pattern (exact match or `*.suffix`).
+fn host_matches_pattern(host: str, pattern: str) -> bool {
+    let p = std.text.ascii_lower_str(std.text.trim(pattern))
+    if p.len() == 0 {
+        return false
+    }
+    if std.text.starts_with(p, "*.") {
+        let suffix = slice_str(p, 1, p.len()) // includes leading '.'
+        return std.text.ends_with(host, suffix) && host.len() > suffix.len()
+    }
+    match normalize_custom_host(p) {
+        .Some(norm) => host == norm,
+        .None => false,
+    }
+}
+
+/// Returns true if `host` should be inspected by IronWarden (42 hosts + 4 wildcards + custom hosts).
+/// Explicitly returns `false` for bare `huggingface.co` model CDN traffic.
+pub fn is_inspected_ai_host(raw_host: str, custom_hosts: [str]) -> bool {
+    let host = match normalize_custom_host(raw_host) {
+        .Some(h) => h,
+        .None => { return false },
+    }
+    if host == "huggingface.co" || host == "cdn-lfs.huggingface.co" || host == "cdn-lfs-us-1.huggingface.co" {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= 42 {
+            break
+        }
+        if host == INSPECTED_AI_HOSTS[i] {
+            return true
+        }
+        continue(i + 1)
+    }
+    if matches_enterprise_wildcard(host) {
+        return true
+    }
+    loop (i: u64 = 0) {
+        if i >= custom_hosts.len {
+            break
+        }
+        if host_matches_pattern(host, custom_hosts[i]) {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+/// Returns true if `host` is blocked by managed policy (`blocked_hosts`).
+pub fn is_blocked_ai_host(raw_host: str, blocked_hosts: [str]) -> bool {
+    let host = match normalize_custom_host(raw_host) {
+        .Some(h) => h,
+        .None => { return false },
+    }
+    loop (i: u64 = 0) {
+        if i >= blocked_hosts.len {
+            break
+        }
+        if host_matches_pattern(host, blocked_hosts[i]) {
+            return true
+        }
+        continue(i + 1)
+    }
+    false
+}
+
+/// Returns true if `(host, path)` corresponds to a prompt-bearing AI request endpoint.
+pub fn is_prompt_endpoint(raw_host: str, path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    if std.text.contains(p, "/chat/completions")
+        || std.text.contains(p, "/v1/messages")
+        || std.text.contains(p, "/v1/responses")
+        || std.text.contains(p, "/v1/completions")
+        || std.text.contains(p, "/backend-api/conversation")
+        || std.text.contains(p, "/chat_conversations/")
+        || std.text.contains(p, "/api/organizations/")
+        || std.text.contains(p, "streamgenerate")
+        || std.text.contains(p, "batchexecute")
+        || std.text.contains(p, "generatecontent")
+        || std.text.contains(p, "gql_post")
+        || std.text.contains(p, "webchannel")
+    {
+        return true
+    }
+    let _h = raw_host
+    false
+}
+
+/// Renders a selective Proxy Auto-Config (`proxy.pac`) script routing inspected AI hosts,
+/// enterprise cloud wildcards, custom hosts, and blocked hosts through `127.0.0.1:<port>`.
+pub fn render_pac_script(port: u64, custom_hosts: [str], blocked_hosts: [str]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("function FindProxyForURL(url, host) {\n")
+    b.push_str("  var h = host.toLowerCase();\n")
+    b.push_str("  if (h === \"huggingface.co\" || h === \"cdn-lfs.huggingface.co\") { return \"DIRECT\"; }\n")
+    b.push_str("  var proxy = \"PROXY 127.0.0.1:")
+    b.push_u64(port)
+    b.push_str("; DIRECT\";\n")
+    b.push_str("  var exactHosts = [\n")
+    loop (i: u64 = 0) {
+        if i >= 42 {
+            break
+        }
+        b.push_str("    \"")
+        b.push_str(INSPECTED_AI_HOSTS[i])
+        b.push_str("\",\n")
+        continue(i + 1)
+    }
+    // Append normalized custom hosts.
+    loop (i: u64 = 0) {
+        if i >= custom_hosts.len {
+            break
+        }
+        match normalize_custom_host(custom_hosts[i]) {
+            .Some(ch) => {
+                b.push_str("    \"")
+                b.push_str(ch)
+                b.push_str("\",\n")
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    // Append normalized blocked hosts so proxy can enforce HTTP 403.
+    loop (i: u64 = 0) {
+        if i >= blocked_hosts.len {
+            break
+        }
+        match normalize_custom_host(blocked_hosts[i]) {
+            .Some(bh) => {
+                b.push_str("    \"")
+                b.push_str(bh)
+                b.push_str("\",\n")
+            },
+            .None => {},
+        }
+        continue(i + 1)
+    }
+    b.push_str("  ];\n")
+    b.push_str("  for (var i = 0; i < exactHosts.length; i++) {\n")
+    b.push_str("    if (h === exactHosts[i]) { return proxy; }\n")
+    b.push_str("  }\n")
+    // Enterprise cloud AI wildcards.
+    b.push_str("  if (shExpMatch(h, \"*.openai.azure.com\") || shExpMatch(h, \"*.services.ai.azure.com\") || shExpMatch(h, \"*-aiplatform.googleapis.com\") || shExpMatch(h, \"bedrock-runtime.*.amazonaws.com\")) {\n")
+    b.push_str("    return proxy;\n")
+    b.push_str("  }\n")
+    b.push_str("  return \"DIRECT\";\n")
+    b.push_str("}\n")
+    b.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Pure Protobuf wire-format codec & recursive scrubber (for Gemini WebChannel)
+// ---------------------------------------------------------------------------
+
+/// Decodes a base-128 unsigned Protobuf varint starting at `pos`.
+/// Returns `.Some((value, next_pos))` or `.None` on truncation or overflow (>10 bytes / >64 bits).
+pub fn decode_varint(buf: [u8], pos: u64) -> Option<(u64, u64)> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= 10 {
+            return .None
+        }
+        if pos + i >= buf.len {
+            return .None
+        }
+        let byte = buf[pos + i]
+        let payload = (byte & 127).to_u64()
+        if i == 9 && payload > 1 {
+            return .None
+        }
+        result = result | (payload << shift)
+        if (byte & 128) == 0 {
+            return .Some((result, pos + i + 1))
+        }
+        shift = shift + 7
+        continue(i + 1)
+    }
+    .None
+}
+
+/// Encodes an unsigned 64-bit integer as a canonical Protobuf base-128 varint.
+pub fn encode_varint(value: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(10)
+    let v = value
+    loop (step: u64 = 0) {
+        if step >= 10 {
+            break
+        }
+        let low = (v & 127).to_u8()
+        v = v >> 7
+        if v == 0 {
+            b.push_byte(low)
+            break
+        } else {
+            b.push_byte(low | 128)
+        }
+        continue(step + 1)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Strictly validates Protobuf wire-format framing across `buf`.
+/// Accepts only valid wire types (0=varint, 1=64-bit, 2=length-delimited, 5=32-bit),
+/// non-zero field numbers, non-overflowing varints, and exact length bounds.
+pub fn validate_protobuf_structure(buf: [u8]) -> bool {
+    let pos: u64 = 0
+    loop (step: u64 = 0) {
+        if pos == buf.len {
+            return true
+        }
+        if pos > buf.len || step > buf.len {
+            return false
+        }
+        let tag_opt = decode_varint(buf, pos)
+        let (tag, after_tag) = match tag_opt {
+            .Some(pair) => pair,
+            .None => { return false },
+        }
+        let field_num = tag >> 3
+        let wire_type = tag & 7
+        if field_num == 0 || field_num > 536870911 {
+            return false
+        }
+        if wire_type == 0 {
+            match decode_varint(buf, after_tag) {
+                .Some((_, next_pos)) => {
+                    pos = next_pos
+                },
+                .None => { return false },
+            }
+        } else if wire_type == 1 {
+            if buf.len - after_tag < 8 {
+                return false
+            }
+            pos = after_tag + 8
+        } else if wire_type == 5 {
+            if buf.len - after_tag < 4 {
+                return false
+            }
+            pos = after_tag + 4
+        } else if wire_type == 2 {
+            match decode_varint(buf, after_tag) {
+                .Some((flen, data_start)) => {
+                    if buf.len - data_start < flen {
+                        return false
+                    }
+                    pos = data_start + flen
+                },
+                .None => { return false },
+            }
+        } else {
+            return false
+        }
+        continue(step + 1)
+    }
+    false
+}
+
+/// Checks if `buf` looks like valid printable UTF-8 prose (not arbitrary binary data).
+fn is_printable_utf8_text(buf: [u8]) -> bool {
+    if buf.len == 0 {
+        return false
+    }
+    // Reject embedded NUL or non-whitespace ASCII control bytes.
+    loop (i: u64 = 0) {
+        if i >= buf.len {
+            break
+        }
+        let b = buf[i]
+        if b < 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+        if b == 127 {
+            return false
+        }
+        continue(i + 1)
+    }
+    try {
+        let _s = std.text.from_utf8_slice(buf)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Heuristic deciding whether a length-delimited Protobuf field payload should be
+/// traversed recursively as a nested Protobuf message rather than treated as raw text or opaque bytes.
+fn is_probable_submessage(buf: [u8]) -> bool {
+    if buf.len < 2 {
+        return false
+    }
+    if !validate_protobuf_structure(buf) {
+        return false
+    }
+    // Walk top-level fields requiring sane field numbers and at least one field.
+    let field_count: u64 = 0
+    let has_len_delim = false
+    let pos: u64 = 0
+    loop (step: u64 = 0) {
+        if pos >= buf.len {
+            break
+        }
+        if step > buf.len {
+            return false
+        }
+        let (tag, after_tag) = match decode_varint(buf, pos) {
+            .Some(pair) => pair,
+            .None => { return false },
+        }
+        let fnum = tag >> 3
+        let wtype = tag & 7
+        if fnum == 0 || fnum > 10000 {
+            return false
+        }
+        field_count = field_count + 1
+        if wtype == 0 {
+            match decode_varint(buf, after_tag) {
+                .Some((_, nxt)) => { pos = nxt },
+                .None => { return false },
+            }
+        } else if wtype == 1 {
+            if buf.len - after_tag < 8 { return false }
+            pos = after_tag + 8
+        } else if wtype == 5 {
+            if buf.len - after_tag < 4 { return false }
+            pos = after_tag + 4
+        } else if wtype == 2 {
+            has_len_delim = true
+            match decode_varint(buf, after_tag) {
+                .Some((flen, dstart)) => {
+                    if buf.len - dstart < flen { return false }
+                    pos = dstart + flen
+                },
+                .None => { return false },
+            }
+        } else {
+            return false
+        }
+        continue(step + 1)
+    }
+    if field_count == 0 {
+        return false
+    }
+    // Strongly distinguish Protobuf submessages from plain ASCII prose.
+    if !is_printable_utf8_text(buf) {
+        return has_len_delim
+    }
+    // If printable UTF-8, treat as submessage only when it starts with a low field-number
+    // length-delimited tag (e.g. 0x0a '\n' for field 1) whose length fits cleanly.
+    let first_tag_opt = decode_varint(buf, 0)
+    match first_tag_opt {
+        .Some((ftag, after_ftag)) => {
+            let wtype = ftag & 7
+            let fnum = ftag >> 3
+            if wtype == 2 && fnum >= 1 && fnum <= 15 {
+                match decode_varint(buf, after_ftag) {
+                    .Some((flen, dstart)) => flen > 0 && dstart + flen <= buf.len && flen < buf.len,
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Copies `buf[start..end]` into an owned `Vec<u8>`.
+fn slice_bytes(buf: [u8], start: u64, end: u64) -> Vec<u8> {
+    if start >= end || start >= buf.len {
+        return Vec.new<u8>()
+    }
+    let clamped = if end > buf.len { buf.len } else { end }
+    let out = std.bytes.Bytes.with_capacity(clamped - start)
+    loop (i: u64 = start) {
+        if i >= clamped {
+            break
+        }
+        out.push_byte(buf[i])
+        continue(i + 1)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Recursively scrubs UTF-8 string fields inside a Protobuf wire-format byte buffer,
+/// recomputing all parent length varints bottom-up while preserving non-PII binary blobs
+/// byte-for-byte untouched.
+/// Returns `(scrubbed_bytes, total_redactions)`.
+pub fn scrub_protobuf_bytes(buf: [u8], max_depth: u64) -> (Vec<u8>, u64) needs { iw.core.PiiShield } {
+    if !validate_protobuf_structure(buf) {
+        let orig = slice_bytes(buf, 0, buf.len)
+        return (orig, 0)
+    }
+    let out = std.bytes.Bytes.with_capacity(buf.len)
+    let total_redactions: u64 = 0
+    let pos: u64 = 0
+    loop (step: u64 = 0) {
+        if pos >= buf.len {
+            break
+        }
+        let (tag, after_tag) = match decode_varint(buf, pos) {
+            .Some(pair) => pair,
+            .None => {
+                // Defensive fallback: copy remainder verbatim.
+                let rest = slice_bytes(buf, pos, buf.len)
+                out.push_bytes(rest)
+                break
+            },
+        }
+        let wire_type = tag & 7
+        if wire_type == 0 {
+            let (_v, next_pos) = match decode_varint(buf, after_tag) {
+                .Some(pair) => pair,
+                .None => {
+                    let rest = slice_bytes(buf, pos, buf.len)
+                    out.push_bytes(rest)
+                    break
+                },
+            }
+            let raw = slice_bytes(buf, pos, next_pos)
+            out.push_bytes(raw)
+            pos = next_pos
+        } else if wire_type == 1 {
+            let next_pos = after_tag + 8
+            let raw = slice_bytes(buf, pos, next_pos)
+            out.push_bytes(raw)
+            pos = next_pos
+        } else if wire_type == 5 {
+            let next_pos = after_tag + 4
+            let raw = slice_bytes(buf, pos, next_pos)
+            out.push_bytes(raw)
+            pos = next_pos
+        } else if wire_type == 2 {
+            let (flen, data_start) = match decode_varint(buf, after_tag) {
+                .Some(pair) => pair,
+                .None => {
+                    let rest = slice_bytes(buf, pos, buf.len)
+                    out.push_bytes(rest)
+                    break
+                },
+            }
+            let data_end = data_start + flen
+            let payload = slice_bytes(buf, data_start, data_end)
+            let new_payload = if max_depth > 0 && is_probable_submessage(payload) {
+                let (nested, n_red) = scrub_protobuf_bytes(payload, max_depth - 1)
+                total_redactions = total_redactions + n_red
+                nested
+            } else if is_printable_utf8_text(payload) {
+                let text = try {
+                    std.text.from_utf8_slice(payload)?
+                } catch {
+                    std.Malformed { .. } => "",
+                }
+                let report = iw.core.PiiShield.sanitize(text, false)
+                if report.redactions.len() > 0 {
+                    total_redactions = total_redactions + report.redactions.len()
+                    std.bytes.of_str(report.sanitized_text)
+                } else {
+                    payload
+                }
+            } else {
+                // Opaque binary blob: preserve byte-for-byte untouched.
+                payload
+            }
+            let tag_bytes = slice_bytes(buf, pos, after_tag)
+            out.push_bytes(tag_bytes)
+            let len_varint = encode_varint(new_payload.len())
+            out.push_bytes(len_varint)
+            out.push_bytes(new_payload)
+            pos = data_end
+        } else {
+            let rest = slice_bytes(buf, pos, buf.len)
+            out.push_bytes(rest)
+            break
+        }
+        continue(step + 1)
+    }
+    (std.bytes.Bytes.into_vec(move out), total_redactions)
+}
+
+/// Scrubs URL-safe Base64 encoded binary Protobuf carried inside Gemini WebChannel
+/// form-urlencoded parameter `req0___data__=...`, preserving other fields verbatim.
+pub fn scrub_gemini_webchannel_body(body: str) -> (str, u64) needs { iw.core.PiiShield } {
+    let parts = split_by_str(body, "&")
+    let out = std.text.Builder.new()
+    let total_redactions: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= parts.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(38) // '&'
+        }
+        let part = parts[i]
+        if std.text.starts_with(part, "req0___data__=") {
+            let encoded_val = slice_str(part, 14, part.len())
+            let decoded_form = try {
+                std.enc.percent_decode_form_bytes(std.bytes.of_str(encoded_val))?
+            } catch {
+                std.Malformed { .. } => {
+                    out.push_str(part)
+                    continue(i + 1)
+                },
+            }
+            // Try URL-safe base64 (lenient handles both padded and unpadded).
+            let pb_bytes = try {
+                std.enc.base64_decode_vec_with(decoded_form, .UrlNoPad, .Lenient)?
+            } catch {
+                std.Malformed { .. } => {
+                    out.push_str(part)
+                    continue(i + 1)
+                },
+            }
+            let (scrubbed_pb, n_red) = scrub_protobuf_bytes(pb_bytes, 8)
+            if n_red > 0 {
+                total_redactions = total_redactions + n_red
+                let b64_scrubbed = std.enc.base64_str(scrubbed_pb, .UrlNoPad)
+                out.push_str("req0___data__=")
+                let pct = std.text.with_capacity(b64_scrubbed.len() + 8)
+                std.enc.push_percent(mut pct, b64_scrubbed, .Form)
+                out.push_str(pct)
+            } else {
+                out.push_str(part)
+            }
+        } else {
+            out.push_str(part)
+        }
+        continue(i + 1)
+    }
+    (out.finish(), total_redactions)
+}
+
+// ---------------------------------------------------------------------------
+// Generic JSON prompt field scrubber (OpenAI, ChatGPT, Anthropic, DeepSeek,
+// Mistral, Grok, Perplexity, Poe GraphQL, Gemini f.req)
+// ---------------------------------------------------------------------------
+
+/// Returns true if a JSON object key typically carries user prompt text.
+fn is_prompt_json_key(key: str) -> bool {
+    key == "content"
+        || key == "prompt"
+        || key == "input"
+        || key == "query"
+        || key == "text"
+        || key == "system"
+        || key == "message"
+        || key == "user_input"
+        || key == "instructions"
+}
+
+/// Scans to the end of a JSON string starting at opening quote `start` in `src`.
+fn find_json_string_end(src: [u8], start: u64) -> Option<u64> {
+    if start >= src.len || src[start] != 34 {
+        return .None
+    }
+    let escaped = false
+    loop (i: u64 = start + 1) {
+        if i >= src.len {
+            return .None
+        }
+        let ch = src[i]
+        if escaped {
+            escaped = false
+            continue(i + 1)
+        }
+        if ch == 92 {
+            escaped = true
+            continue(i + 1)
+        }
+        if ch == 34 {
+            return .Some(i + 1)
+        }
+        continue(i + 1)
+    }
+    .None
+}
+
+/// Rewrites JSON string values for known prompt keys using `iw.core.PiiShield`.
+/// Also handles string arrays inside `"parts"` (OpenAI/ChatGPT Web `content.parts`).
+/// Returns `(rewritten_json, redactions_count, merged_token_map, is_blocked)`.
+pub fn scrub_json_prompts_with_tokens(
+    json_str: str,
+    check_injection: bool,
+) -> (str, u64, Map<str, str>, bool) needs { iw.core.PiiShield } {
+    let src = std.bytes.of_str(json_str)
+    let out = std.text.Builder.new()
+    let tokens = Map.new<str, str>()
+    let total_redactions: u64 = 0
+    let any_blocked = false
+    let in_parts_array = false
+    let pending_prompt_value = false
+    let last_key = ""
+
+    loop (i: u64 = 0) {
+        if i >= src.len() {
+            break
+        }
+        let ch = src[i]
+        if ch == 34 { // '"'
+            match find_json_string_end(src, i) {
+                .Some(end_pos) => {
+                    // Check if followed by ':' (this string is an object key).
+                    let j = end_pos
+                    loop (k: u64 = end_pos) {
+                        if k >= src.len() {
+                            j = k
+                            break
+                        }
+                        let ws = src[k]
+                        if ws != 32 && ws != 9 && ws != 10 && ws != 13 {
+                            j = k
+                            break
+                        }
+                        continue(k + 1)
+                    }
+                    let json_at = i
+                    let decoded = try {
+                        std.json.get_str(src, mut json_at)?
+                    } catch {
+                        std.json.Bad { .. } => {
+                            out.push_str_range(json_str, i, end_pos - i)
+                            continue(end_pos)
+                        },
+                    }
+                    if j < src.len() && src[j] == 58 { // ':'
+                        last_key = decoded
+                        pending_prompt_value = is_prompt_json_key(last_key)
+                        out.push_str_range(json_str, i, end_pos - i)
+                    } else if pending_prompt_value || in_parts_array {
+                        let report = iw.core.PiiShield.sanitize(decoded, check_injection)
+                        if report.is_blocked {
+                            any_blocked = true
+                        }
+                        total_redactions = total_redactions + report.redactions.len()
+                        let rkeys = report.token_map.keys()
+                        loop (rk: u64 = 0) {
+                            if rk >= rkeys.len() {
+                                break
+                            }
+                            let key_name = rkeys[rk].clone()
+                            match report.token_map.lookup_str(key_name) {
+                                .Some(val) => {
+                                    tokens.insert(key_name, val)
+                                },
+                                .None => {},
+                            }
+                            continue(rk + 1)
+                        }
+                        out.push_str(escape_json_str(report.sanitized_text))
+                        if !in_parts_array {
+                            pending_prompt_value = false
+                        }
+                    } else {
+                        out.push_str_range(json_str, i, end_pos - i)
+                    }
+                    continue(end_pos)
+                },
+                .None => {
+                    out.push_str_range(json_str, i, src.len() - i)
+                    break
+                },
+            }
+        } else {
+            if ch == 91 && (last_key == "parts" || last_key == "messages") {
+                if last_key == "parts" {
+                    in_parts_array = true
+                }
+                pending_prompt_value = false
+            } else if ch == 93 && in_parts_array {
+                in_parts_array = false
+            } else if ch == 44 && !in_parts_array {
+                pending_prompt_value = false
+            } else if ch == 125 {
+                pending_prompt_value = false
+            }
+            if ch < 128 {
+                out.push_byte(ch)
+                continue(i + 1)
+            } else {
+                let seq_len: u64 = if (ch & 224) == 192 { 2 }
+                    else if (ch & 240) == 224 { 3 }
+                    else if (ch & 248) == 240 { 4 }
+                    else { 1 }
+                let end_i = if i + seq_len <= src.len() { i + seq_len } else { src.len() }
+                out.push_str_range(json_str, i, end_i - i)
+                continue(end_i)
+            }
+        }
+    }
+    (out.finish(), total_redactions, tokens, any_blocked)
+}
+
+/// Scrubs OpenAI / ChatGPT Web / DeepSeek / Mistral / Grok / Perplexity / Poe GraphQL JSON payloads.
+pub fn scrub_openai_json(body: str) -> (str, u64) needs { iw.core.PiiShield } {
+    let (clean, count, _tokens, _blocked) = scrub_json_prompts_with_tokens(body, true)
+    (clean, count)
+}
+
+/// Scrubs Anthropic `/v1/messages` and Claude Web JSON payloads.
+pub fn scrub_anthropic_json(body: str) -> (str, u64) needs { iw.core.PiiShield } {
+    let (clean, count, _tokens, _blocked) = scrub_json_prompts_with_tokens(body, true)
+    (clean, count)
+}
+
+/// Scrubs Google Gemini `f.req` form-urlencoded nested JSON payloads.
+pub fn scrub_gemini_freq_body(body: str) -> (str, u64) needs { iw.core.PiiShield } {
+    let parts = split_by_str(body, "&")
+    let out = std.text.Builder.new()
+    let total_redactions: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= parts.len() {
+            break
+        }
+        if i > 0 {
+            out.push_byte(38)
+        }
+        let part = parts[i]
+        if std.text.starts_with(part, "f.req=") {
+            let encoded = slice_str(part, 6, part.len())
+            let decoded_bytes = try {
+                std.enc.percent_decode_form_bytes(std.bytes.of_str(encoded))?
+            } catch {
+                std.Malformed { .. } => {
+                    out.push_str(part)
+                    continue(i + 1)
+                },
+            }
+            let decoded_str = std.text.from_utf8_lossy(decoded_bytes)
+            // Scrub all inner string literals inside nested Gemini JSON arrays.
+            let report = iw.core.PiiShield.sanitize(decoded_str, true)
+            if report.redactions.len() > 0 {
+                total_redactions = total_redactions + report.redactions.len()
+                let pct = std.text.with_capacity(report.sanitized_text.len() + 16)
+                std.enc.push_percent(mut pct, report.sanitized_text, .Form)
+                out.push_str("f.req=")
+                out.push_str(pct)
+            } else {
+                out.push_str(part)
+            }
+        } else {
+            out.push_str(part)
+        }
+        continue(i + 1)
+    }
+    (out.finish(), total_redactions)
+}
+
+/// Dispatches provider-appropriate wire payload scrubbing for `(host, path, body)`.
+pub fn scrub_provider_payload(raw_host: str, path: str, body: str) -> (str, u64) needs { iw.core.PiiShield } {
+    let host = match normalize_custom_host(raw_host) {
+        .Some(h) => h,
+        .None => "",
+    }
+    if std.text.contains(body, "req0___data__=") {
+        return scrub_gemini_webchannel_body(body)
+    }
+    if std.text.contains(body, "f.req=") {
+        return scrub_gemini_freq_body(body)
+    }
+    if std.text.contains(host, "anthropic") || std.text.contains(host, "claude.ai") || std.text.contains(path, "/v1/messages") {
+        return scrub_anthropic_json(body)
+    }
+    scrub_openai_json(body)
+}

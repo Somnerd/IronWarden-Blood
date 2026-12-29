@@ -1,0 +1,227 @@
+namespace iw.gateway
+
+@derive(std.Json, Eq, Show)
+struct McpRpcHeader {
+    pub jsonrpc: str = "2.0",
+    pub id: Option<i64> = .None,
+    pub method: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+struct McpServerInfo {
+    pub name: str,
+    pub version: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpToolsCap {}
+
+@derive(std.Json, Eq, Show)
+struct McpCapabilities {
+    pub tools: McpToolsCap,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpInitializeResult {
+    pub protocolVersion: str,
+    pub capabilities: McpCapabilities,
+    pub serverInfo: McpServerInfo,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpToolContent {
+    pub content_type: str,
+    pub text: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpStatusPayload {
+    pub version: str,
+    pub active_preset: str,
+    pub status: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpScrubArgs {
+    pub text: str,
+    pub check_injection: bool = true,
+}
+
+@derive(std.Json, Eq, Show)
+struct McpRestoreArgs {
+    pub text: str,
+    pub token_map: Map<str, str>,
+}
+
+fn rpc_ok(id_opt: Option<i64>, result_json: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    match id_opt {
+        .Some(id) => b.push_i64(id),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"result\":")
+    b.push_str(result_json)
+    b.push_byte(125)
+    b.finish()
+}
+
+fn rpc_error(id_opt: Option<i64>, code: i64, message: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    match id_opt {
+        .Some(id) => b.push_i64(id),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_str(",\"message\":")
+    b.push_str(escape_json_str(message))
+    b.push_str("}}")
+    b.finish()
+}
+
+fn tool_text_result(text: str, is_error: bool) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(escape_json_str(text))
+    b.push_str("}],\"isError\":")
+    b.push_bool(is_error)
+    b.push_byte(125)
+    b.finish()
+}
+
+/// Static JSON Schema descriptor for all 4 IronWarden MCP tools.
+pub fn mcp_tools_list_json() -> str {
+    "{\"tools\":[{\"name\":\"ironwarden_scrub\",\"description\":\"Scrub PII and secrets from text and return sanitized text plus token_map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"check_injection\":{\"type\":\"boolean\"}},\"required\":[\"text\"]}},{\"name\":\"ironwarden_restore\",\"description\":\"Restore redacted placeholders using a session token_map.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"},\"token_map\":{\"type\":\"object\"}},\"required\":[\"text\",\"token_map\"]}},{\"name\":\"ironwarden_status\",\"description\":\"Return IronWarden version and active compliance preset.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"ironwarden_verify_audit\",\"description\":\"Verify the tamper-evident HMAC-SHA256 SQLite audit chain.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}"
+}
+
+/// Extracts the raw JSON substring of `params.name` and `params.arguments` using `std.json.Cursor`.
+fn extract_tool_call(line: str) -> Option<(str, str)> {
+    let src = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(src)
+    let params = try {
+        root.get_field("params")?
+    } catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    let pcur = match params {
+        .Some(c) => c,
+        .None => { return .None },
+    }
+    let name = try {
+        pcur.opt_str("name")?
+    } catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    let tool_name = match name {
+        .Some(n) => n,
+        .None => { return .None },
+    }
+    let args_opt = try {
+        pcur.get_field("arguments")?
+    } catch {
+        std.json.Bad { .. } => { return .None },
+    }
+    let args_json = match args_opt {
+        .Some(ac) => {
+            let raw = try {
+                ac.raw()?
+            } catch {
+                std.json.Bad { .. } => { return .Some((tool_name, "{}")) },
+            }
+            std.text.from_utf8_lossy(raw)
+        },
+        .None => "{}",
+    }
+    .Some((tool_name, args_json))
+}
+
+/// Handles a single JSON-RPC 2.0 MCP request line using typed effects.
+/// Supports `initialize`, `tools/list`, and `tools/call`.
+pub fn handle_mcp_request(line: str) -> str needs { iw.core.PiiShield, iw.core.AuditLedger } {
+    let src = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(src)
+    let method_opt = try {
+        root.opt_str("method")?
+    } catch {
+        std.json.Bad { .. } => { return rpc_error(.None, -32700, "parse error: invalid JSON") },
+    }
+    let id_opt: Option<i64> = try {
+        root.opt_i64("id")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let method = match method_opt {
+        .Some(m) => m,
+        .None => { return rpc_error(id_opt, -32600, "invalid request: missing method") },
+    }
+
+    if method == "initialize" {
+        let init = McpInitializeResult {
+            protocolVersion: "2024-11-05",
+            capabilities: McpCapabilities { tools: McpToolsCap {} },
+            serverInfo: McpServerInfo {
+                name: "ironwarden-blood",
+                version: GATEWAY_VERSION,
+            },
+        }
+        return rpc_ok(id_opt, std.json.encode(init))
+    }
+
+    if method == "tools/list" {
+        return rpc_ok(id_opt, mcp_tools_list_json())
+    }
+
+    if method == "tools/call" {
+        let (tool_name, args_json) = match extract_tool_call(line) {
+            .Some(pair) => pair,
+            .None => { return rpc_error(id_opt, -32602, "invalid params: expected name and arguments") },
+        }
+        if tool_name == "ironwarden_scrub" {
+            let args = try {
+                std.json.decode<McpScrubArgs>(args_json)?
+            } catch {
+                std.json.Bad { .. } => { return rpc_error(id_opt, -32602, "invalid arguments for ironwarden_scrub") },
+            }
+            let report = iw.core.PiiShield.sanitize(args.text, args.check_injection)
+            try {
+                iw.core.AuditLedger.append_event(report, args.text, "mcp")?
+            } catch {
+                _ => {},
+            }
+            return rpc_ok(id_opt, tool_text_result(std.json.encode(report), false))
+        }
+        if tool_name == "ironwarden_restore" {
+            let args = try {
+                std.json.decode<McpRestoreArgs>(args_json)?
+            } catch {
+                std.json.Bad { .. } => { return rpc_error(id_opt, -32602, "invalid arguments for ironwarden_restore") },
+            }
+            let restored = iw.core.PiiShield.restore(args.text, args.token_map)
+            return rpc_ok(id_opt, tool_text_result(restored, false))
+        }
+        if tool_name == "ironwarden_status" {
+            let active = iw.core.PiiShield.active_preset()
+            let st = McpStatusPayload {
+                version: GATEWAY_VERSION,
+                active_preset: active.as_str(),
+                status: "ready",
+            }
+            return rpc_ok(id_opt, tool_text_result(std.json.encode(st), false))
+        }
+        if tool_name == "ironwarden_verify_audit" {
+            let report = try {
+                iw.core.AuditLedger.verify_chain()?
+            } catch {
+                _ => {
+                    return rpc_ok(id_opt, tool_text_result("audit verification failed", true))
+                },
+            }
+            return rpc_ok(id_opt, tool_text_result(std.json.encode(report), false))
+        }
+        return rpc_error(id_opt, -32602, std.text.concat("unknown tool: ", tool_name))
+    }
+
+    rpc_error(id_opt, -32601, std.text.concat("method not found: ", method))
+}

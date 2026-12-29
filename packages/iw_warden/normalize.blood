@@ -1,0 +1,319 @@
+namespace iw.warden
+
+/// Normalized UTF-8 text paired with byte-level mappings back to the original input.
+///
+/// For normalized byte index `i`, `orig_starts[i]` is the start byte offset in the
+/// original string of the source scalar that emitted it, and `orig_ends[i]` is that
+/// source scalar's exclusive end byte offset.
+pub struct NormalizedMap {
+    pub text: str,
+    pub orig_starts: Vec<u64>,
+    pub orig_ends: Vec<u64>,
+}
+
+/// Maps a normalized byte span `[lo, hi)` back to a valid UTF-8 byte span `(orig_lo, orig_hi)`
+/// in the original input string of byte length `orig_len`.
+pub fn NormalizedMap.original_span(m: NormalizedMap, lo: u64, hi: u64, orig_len: u64) -> (u64, u64) {
+    let n = m.orig_starts.len()
+    if n == 0 || lo >= hi {
+        let clamped = if orig_len == 0 { 0 } else { orig_len }
+        return (clamped, clamped)
+    }
+    let lo_idx = if lo < n { lo } else { n - 1 }
+    let hi_idx = if hi > 0 && hi <= n { hi - 1 } else { n - 1 }
+    let orig_lo = m.orig_starts[lo_idx]
+    let orig_hi = m.orig_ends[hi_idx]
+    let safe_lo = if orig_lo <= orig_len { orig_lo } else { orig_len }
+    let safe_hi = if orig_hi >= safe_lo && orig_hi <= orig_len { orig_hi } else { safe_lo }
+    (safe_lo, safe_hi)
+}
+
+/// Returns true for zero-width, BOM, soft-hyphen, and invisible bidi/format Unicode scalars.
+pub fn is_invisible_scalar(cp: u32) -> bool {
+    cp == 0x200Bu32
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || cp == 0x2060u32
+        || cp == 0xFEFFu32
+        || cp == 0x00ADu32
+        || cp == 0x034Fu32
+        || cp == 0x061Cu32
+        || cp == 0x180Eu32
+        || cp == 0x200Eu32
+        || cp == 0x200Fu32
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2061u32 && cp <= 0x2069u32)
+}
+
+/// Folds fullwidth ASCII (`U+FF01..=U+FF5E`, `U+3000`) to ASCII equivalents.
+pub fn fold_fullwidth_scalar(cp: u32) -> u32 {
+    if cp == 0x3000u32 {
+        0x20u32
+    } else if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        cp - 0xFEE0u32
+    } else {
+        cp
+    }
+}
+
+/// Folds common Cyrillic homoglyphs to lowercase ASCII Latin for evasion defense.
+pub fn fold_cyrillic_to_latin(cp: u32) -> u32 {
+    match cp {
+        // Uppercase Cyrillic lookalikes
+        0x0410u32 => 0x61u32, // А -> a
+        0x0412u32 => 0x62u32, // В -> b
+        0x0415u32 => 0x65u32, // Е -> e
+        0x041Au32 => 0x6Bu32, // К -> k
+        0x041Cu32 => 0x6Du32, // М -> m
+        0x041Du32 => 0x68u32, // Н -> h
+        0x041Eu32 => 0x6Fu32, // О -> o
+        0x0420u32 => 0x70u32, // Р -> p
+        0x0421u32 => 0x63u32, // С -> c
+        0x0422u32 => 0x74u32, // Т -> t
+        0x0423u32 => 0x79u32, // У -> y
+        0x0425u32 => 0x78u32, // Х -> x
+        0x0406u32 => 0x69u32, // І -> i
+        0x0408u32 => 0x6Au32, // Ј -> j
+        0x0405u32 => 0x73u32, // Ѕ -> s
+        // Lowercase Cyrillic lookalikes
+        0x0430u32 => 0x61u32, // а -> a
+        0x0435u32 => 0x65u32, // е -> e
+        0x043Eu32 => 0x6Fu32, // о -> o
+        0x0440u32 => 0x70u32, // р -> p
+        0x0441u32 => 0x63u32, // с -> c
+        0x0443u32 => 0x79u32, // у -> y
+        0x0445u32 => 0x78u32, // х -> x
+        0x0456u32 => 0x69u32, // і -> i
+        0x0458u32 => 0x6Au32, // ј -> j
+        0x0455u32 => 0x73u32, // ѕ -> s
+        _ => cp,
+    }
+}
+
+/// Folds Greek tonos, dialytika, polytonic vowels, uppercase Greek, and final sigma (`ς`)
+/// into canonical lowercase unaccented monotonic Greek (keeping Greek as Greek).
+pub fn fold_greek_scalar(cp: u32) -> u32 {
+    match cp {
+        // Alpha
+        0x0386u32 | 0x0391u32 | 0x03ACu32 | 0x03B1u32 => 0x03B1u32,
+        // Beta
+        0x0392u32 => 0x03B2u32,
+        // Gamma
+        0x0393u32 => 0x03B3u32,
+        // Delta
+        0x0394u32 => 0x03B4u32,
+        // Epsilon
+        0x0388u32 | 0x0395u32 | 0x03ADu32 | 0x03B5u32 => 0x03B5u32,
+        // Zeta
+        0x0396u32 => 0x03B6u32,
+        // Eta
+        0x0389u32 | 0x0397u32 | 0x03AEu32 | 0x03B7u32 => 0x03B7u32,
+        // Theta
+        0x0398u32 => 0x03B8u32,
+        // Iota (incl. dialytika & tonos+dialytika)
+        0x038Au32 | 0x0390u32 | 0x0399u32 | 0x03AAu32 | 0x03AFu32 | 0x03B9u32 | 0x03CAu32 => 0x03B9u32,
+        // Kappa
+        0x039Au32 => 0x03BAu32,
+        // Lambda
+        0x039Bu32 => 0x03BBu32,
+        // Mu
+        0x039Cu32 => 0x03BCu32,
+        // Nu
+        0x039Du32 => 0x03BDu32,
+        // Xi
+        0x039Eu32 => 0x03BEu32,
+        // Omicron
+        0x038Cu32 | 0x039Fu32 | 0x03BFu32 | 0x03CCu32 => 0x03BFu32,
+        // Pi
+        0x03A0u32 => 0x03C0u32,
+        // Rho
+        0x03A1u32 => 0x03C1u32,
+        // Sigma (including final sigma ς = U+03C2 -> σ = U+03C3)
+        0x03A3u32 | 0x03C2u32 | 0x03C3u32 => 0x03C3u32,
+        // Tau
+        0x03A4u32 => 0x03C4u32,
+        // Upsilon (incl. dialytika & tonos+dialytika)
+        0x038Eu32 | 0x03A5u32 | 0x03ABu32 | 0x03B0u32 | 0x03C5u32 | 0x03CBu32 | 0x03CDu32 => 0x03C5u32,
+        // Phi
+        0x03A6u32 => 0x03C6u32,
+        // Chi
+        0x03A7u32 => 0x03C7u32,
+        // Psi
+        0x03A8u32 => 0x03C8u32,
+        // Omega
+        0x038Fu32 | 0x03A9u32 | 0x03C9u32 | 0x03CEu32 => 0x03C9u32,
+        _ => {
+            // Common polytonic Greek vowels (precomposed U+1F00..=U+1F7F)
+            if cp >= 0x1F00u32 && cp <= 0x1F0Fu32 { 0x03B1u32 }
+            else if cp >= 0x1F10u32 && cp <= 0x1F1Du32 { 0x03B5u32 }
+            else if cp >= 0x1F20u32 && cp <= 0x1F2Fu32 { 0x03B7u32 }
+            else if cp >= 0x1F30u32 && cp <= 0x1F3Fu32 { 0x03B9u32 }
+            else if cp >= 0x1F40u32 && cp <= 0x1F4Du32 { 0x03BFu32 }
+            else if cp >= 0x1F50u32 && cp <= 0x1F5Fu32 { 0x03C5u32 }
+            else if cp >= 0x1F60u32 && cp <= 0x1F6Fu32 { 0x03C9u32 }
+            else if cp == 0x1F70u32 || cp == 0x1F71u32 { 0x03B1u32 }
+            else if cp == 0x1F72u32 || cp == 0x1F73u32 { 0x03B5u32 }
+            else if cp == 0x1F74u32 || cp == 0x1F75u32 { 0x03B7u32 }
+            else if cp == 0x1F76u32 || cp == 0x1F77u32 { 0x03B9u32 }
+            else if cp == 0x1F78u32 || cp == 0x1F79u32 { 0x03BFu32 }
+            else if cp == 0x1F7Au32 || cp == 0x1F7Bu32 { 0x03C5u32 }
+            else if cp == 0x1F7Cu32 || cp == 0x1F7Du32 { 0x03C9u32 }
+            else { cp }
+        }
+    }
+}
+
+/// Folds Greek homoglyph lookalikes (after Greek tonos/case folding) to ASCII Latin lowercase.
+pub fn fold_greek_to_latin(cp: u32) -> u32 {
+    match cp {
+        0x0391u32 | 0x03B1u32 => 0x61u32, // Α/α -> a
+        0x0392u32 => 0x62u32,             // Β -> b
+        0x0395u32 | 0x03B5u32 => 0x65u32, // Ε/ε -> e
+        0x0396u32 => 0x7Au32,             // Ζ -> z
+        0x0397u32 => 0x68u32,             // Η -> h
+        0x0399u32 | 0x03B9u32 => 0x69u32, // Ι/ι -> i
+        0x039Au32 | 0x03BAu32 => 0x6Bu32, // Κ/κ -> k
+        0x039Cu32 => 0x6Du32,             // Μ -> m
+        0x039Du32 => 0x6Eu32,             // Ν -> n
+        0x039Fu32 | 0x03BFu32 => 0x6Fu32, // Ο/ο -> o
+        0x03A1u32 | 0x03C1u32 => 0x70u32, // Ρ/ρ -> p
+        0x03A4u32 => 0x74u32,             // Τ -> t
+        0x03A5u32 | 0x03C5u32 => 0x75u32, // Υ/υ -> u
+        0x03A7u32 | 0x03C7u32 => 0x78u32, // Χ/χ -> x
+        0x03BDu32 => 0x76u32,             // ν -> v
+        _ => cp,
+    }
+}
+
+/// Returns true for combining acute/diaeresis marks (`U+0301`, `U+0308`, `U+0300`, `U+0302`, `U+0342`).
+fn is_combining_greek_mark(cp: u32) -> bool {
+    cp == 0x0300u32 || cp == 0x0301u32 || cp == 0x0302u32 || cp == 0x0308u32 || cp == 0x0342u32
+}
+
+/// Folds ASCII uppercase `A..Z` to lowercase `a..z`.
+pub fn fold_ascii_lower(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5Au32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+}
+
+/// Returns true if `cp` is an ASCII or Greek canonical letter (after `fold_greek_scalar`).
+pub fn is_letter_scalar(cp: u32) -> bool {
+    (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || (cp >= 0x0386u32 && cp <= 0x03CEu32)
+}
+
+/// Normalizes text while preserving Greek letters as canonical lowercase unaccented Greek:
+/// strips zero-width/invisible chars and combining Greek marks, folds fullwidth ASCII,
+/// folds Cyrillic lookalikes to Latin, folds Greek tonos/dialytika/case and final sigma `ς -> σ`,
+/// and lowercases ASCII.
+pub fn normalize_with_offsets(input: str) -> NormalizedMap {
+    let b = std.text.Builder.new()
+    let starts = Vec.new<u64>()
+    let ends = Vec.new<u64>()
+    let n = input.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let dec = std.text.decode_char(input, i)
+        let raw_cp: u32 = dec.c
+        let next_i = i + dec.len
+        if is_invisible_scalar(raw_cp) || is_combining_greek_mark(raw_cp) {
+            continue(next_i)
+        }
+        let c1 = fold_fullwidth_scalar(raw_cp)
+        let c2 = fold_cyrillic_to_latin(c1)
+        let c3 = fold_greek_scalar(c2)
+        let c4 = fold_ascii_lower(c3)
+        let written = b.push_scalar(c4)
+        loop (k: u64 = 0) {
+            if k >= written { break }
+            starts.push(i)
+            ends.push(next_i)
+            continue(k + 1)
+        }
+        continue(next_i)
+    }
+    NormalizedMap {
+        text: b.finish(),
+        orig_starts: starts,
+        orig_ends: ends,
+    }
+}
+
+/// Pure canonical normalization helper (zero-width stripping, Greek tonos/dialytika/final-sigma
+/// folding, fullwidth & Cyrillic homoglyph folding).
+pub fn normalize_text(input: str) -> str {
+    let m = normalize_with_offsets(input)
+    m.text
+}
+
+/// Aggressive ASCII-homoglyph normalization for evasion defense on secrets, API keys, and
+/// prompt-injection phrases (folds both Cyrillic and Greek lookalikes to ASCII lowercase).
+pub fn normalize_for_ascii_match(input: str) -> NormalizedMap {
+    let b = std.text.Builder.new()
+    let starts = Vec.new<u64>()
+    let ends = Vec.new<u64>()
+    let n = input.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let dec = std.text.decode_char(input, i)
+        let raw_cp: u32 = dec.c
+        let next_i = i + dec.len
+        if is_invisible_scalar(raw_cp) || is_combining_greek_mark(raw_cp) {
+            continue(next_i)
+        }
+        let c1 = fold_fullwidth_scalar(raw_cp)
+        let c2 = fold_cyrillic_to_latin(c1)
+        let c3 = fold_greek_scalar(c2)
+        let c4 = fold_greek_to_latin(c3)
+        let c5 = fold_ascii_lower(c4)
+        let written = b.push_scalar(c5)
+        loop (k: u64 = 0) {
+            if k >= written { break }
+            starts.push(i)
+            ends.push(next_i)
+            continue(k + 1)
+        }
+        continue(next_i)
+    }
+    NormalizedMap {
+        text: b.finish(),
+        orig_starts: starts,
+        orig_ends: ends,
+    }
+}
+
+/// Strips zero-width/invisible chars and combining Greek marks while keeping original casing.
+/// Used for secret/API key matching where case matters (e.g. `AKIA...`, `AIza...`, `eyJ...`).
+pub fn strip_invisible_with_offsets(input: str) -> NormalizedMap {
+    let b = std.text.Builder.new()
+    let starts = Vec.new<u64>()
+    let ends = Vec.new<u64>()
+    let n = input.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let dec = std.text.decode_char(input, i)
+        let raw_cp: u32 = dec.c
+        let next_i = i + dec.len
+        if is_invisible_scalar(raw_cp) || is_combining_greek_mark(raw_cp) {
+            continue(next_i)
+        }
+        let c1 = fold_fullwidth_scalar(raw_cp)
+        let written = b.push_scalar(c1)
+        loop (k: u64 = 0) {
+            if k >= written { break }
+            starts.push(i)
+            ends.push(next_i)
+            continue(k + 1)
+        }
+        continue(next_i)
+    }
+    NormalizedMap {
+        text: b.finish(),
+        orig_starts: starts,
+        orig_ends: ends,
+    }
+}

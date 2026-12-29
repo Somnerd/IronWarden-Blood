@@ -1,0 +1,5 @@
+Package {
+    name: "iw_core"
+    version: "0.1.0"
+    caps: [.Random]
+}

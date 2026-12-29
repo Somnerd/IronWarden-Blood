@@ -1,0 +1,475 @@
+namespace iw.app
+
+// C allocator + atomic opaque handle slot used by the C-ABI shared library.
+// Blood forbids mutable globals; state lives inside a `std.hot` shared box
+// whose opaque u64 handle is stored in `ffi_state.c`.
+extern service CAlloc {
+    fn c_malloc(size: std.ffi.CSize) -> std.ffi.MutPtr<u8> = "malloc";
+    fn c_free(ptr: std.ffi.MutPtr<u8>) = "free";
+    fn get_handle() -> u64 = "iw_ffi_get_handle";
+    fn set_handle(handle: u64) = "iw_ffi_set_handle";
+    fn swap_handle(handle: u64) -> u64 = "iw_ffi_swap_handle";
+}
+
+struct FfiShieldState {
+    pub engine: iw.warden.WardenEngine,
+    pub token_map: Map<str, str>,
+    pub db_path: str,
+    pub pepper: Vec<u8>,
+    pub running: bool,
+}
+
+@derive(std.Json, Eq, Show)
+struct FfiStatusJson {
+    pub running: bool,
+    pub version: str,
+    pub active_preset: str,
+    pub policy_locked: bool,
+    pub policy_version: u64,
+    pub extra_rules_count: u64,
+    pub blocked_ai_hosts_count: u64,
+}
+
+@derive(std.Json, Eq, Show)
+struct FfiErrorJson {
+    pub error: str,
+}
+
+@derive(std.Json, Eq, Show)
+struct FfiPolicyJson {
+    pub policy_version: u64 = 0,
+    pub locked_preset: Option<str> = .None,
+    pub extra_rules_yaml: str = "",
+    pub blocked_ai_hosts: Vec<str> = [],
+    pub custom_ai_hosts: Vec<str> = [],
+}
+
+priv fn alloc_c_string(s: str) -> std.ffi.Ptr<u8> needs { CAlloc, std.Unsafe } {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let buf: std.ffi.MutPtr<u8> = CAlloc.c_malloc(std.ffi.CSize.from_u64(n + 1))
+    if buf.is_null() {
+        return std.ffi.Ptr.null<u8>()
+    }
+    let i: u64 = 0
+    while i < n {
+        buf.write_at(i, bytes[i])
+        i = i + 1
+    }
+    buf.write_at(n, 0u8)
+    std.ffi.Ptr.as_const(buf)
+}
+
+priv fn opt_cstr_to_str(opt: Option<std.ffi.CStr>) -> Option<str> {
+    match opt {
+        .None => .None,
+        .Some(cs) => {
+            try {
+                .Some(cs.to_str()?)
+            } catch {
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn ensure_db_schema(db_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if db_path.len() == 0 {
+        return true
+    }
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            iw.gateway.init_audit_schema()?
+        }
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn append_audit_if_configured(
+    db_path: str,
+    pepper: [u8],
+    report: iw.core.ScrubbingReport,
+    raw_input: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if db_path.len() == 0 {
+        return ()
+    }
+    try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            let _id = iw.gateway.append_audit_event(pepper, report, raw_input, "ffi")?
+        }
+    } catch {
+        _ => (),
+    }
+}
+
+/// Returns the heap-allocated version string (`"1.4.0-blood"`).
+/// Caller MUST release with `iw_free_string`.
+@export("iw_version")
+pub fn iw_version() -> std.ffi.Ptr<u8> {
+    provide { std.Unsafe } {
+        provide { CAlloc } {
+            alloc_c_string(iw.core.VERSION)
+        }
+    }
+}
+
+/// Releases a heap-allocated string returned by any `iw_*` function.
+/// Safe to call with `NULL`.
+@export("iw_free_string")
+pub fn iw_free_string(ptr: Option<std.ffi.MutPtr<u8>>) {
+    match ptr {
+        .None => (),
+        .Some(p) => {
+            if !p.is_null() {
+                provide { CAlloc } {
+                    CAlloc.c_free(p)
+                }
+            }
+        },
+    }
+}
+
+/// Starts (or replaces) the global IronWarden shield instance.
+/// Returns `0` on success, `-1` on invalid preset, `-2` on secret generation failure,
+/// `-3` on SQLite schema error, `-4` on handle storage failure.
+@export("iw_start_shield")
+pub fn iw_start_shield(preset: Option<std.ffi.CStr>, db_path: Option<std.ffi.CStr>) -> i32 {
+    let preset_str = match opt_cstr_to_str(preset) {
+        .Some(s) => s,
+        .None => "full_sovereign",
+    }
+    let parsed_preset = match iw.core.PresetId.from_str(preset_str) {
+        .Some(p) => p,
+        .None => return -1,
+    }
+    let db = match opt_cstr_to_str(db_path) {
+        .Some(s) => s,
+        .None => "",
+    }
+    provide { std.sys.Host } {
+        if !ensure_db_schema(db) {
+            return -3
+        }
+        let secrets = try {
+            iw.core.generate_device_secrets()?
+        } catch {
+            _ => return -2,
+        }
+        let st = FfiShieldState {
+            engine: iw.warden.WardenEngine.new(parsed_preset),
+            token_map: Map.new<str, str>(),
+            db_path: db,
+            pepper: secrets.pepper,
+            running: true,
+        }
+        let handle = match std.hot.try_box_new_shared(move st) {
+            .Ok(h) => h,
+            .Err(_) => return -4,
+        }
+        provide { CAlloc } {
+            let old = CAlloc.swap_handle(handle)
+            if old != 0 {
+                let _dropped = std.hot.try_box_drop<FfiShieldState>(old)
+            }
+        }
+        0
+    }
+}
+
+/// Stops the global IronWarden shield instance and releases its state.
+@export("iw_stop_shield")
+pub fn iw_stop_shield() -> i32 {
+    provide { CAlloc } {
+        let old = CAlloc.swap_handle(0)
+        if old != 0 {
+            let _dropped = std.hot.try_box_drop<FfiShieldState>(old)
+        }
+    }
+    0
+}
+
+/// Scrubs UTF-8 text and returns a heap-allocated JSON `ScrubbingReport`.
+/// Caller MUST release with `iw_free_string`.
+@export("iw_scrub_text")
+pub fn iw_scrub_text(input: Option<std.ffi.CStr>) -> std.ffi.Ptr<u8> {
+    let text = match opt_cstr_to_str(input) {
+        .Some(s) => s,
+        .None => {
+            return provide { std.Unsafe } {
+                provide { CAlloc } {
+                    alloc_c_string(std.json.encode(FfiErrorJson { error: "null or invalid utf-8 input" }))
+                }
+            }
+        },
+    }
+    provide { std.Unsafe } {
+        provide { CAlloc, std.sys.Host } {
+            let handle = CAlloc.get_handle()
+            if handle == 0 {
+                let report = iw.warden.scan_text_with_preset(text, .FullSovereign)
+                return alloc_c_string(std.json.encode(report))
+            }
+            match std.hot.try_box_take<FfiShieldState>(handle) {
+                .None => alloc_c_string(std.json.encode(FfiErrorJson { error: "shield state busy or invalid" })),
+                .Some(st) => {
+                    let report = st.engine.sanitize(text, true)
+                    for (k, v) in report.token_map.entries() {
+                        st.token_map.insert(k.clone(), v.clone())
+                    }
+                    let db_copy = st.db_path.clone()
+                    let pepper_copy = st.pepper.clone()
+                    let encoded = std.json.encode(report)
+                    let _prev = std.hot.try_box_put(handle, move st)
+                    append_audit_if_configured(db_copy, pepper_copy, report, text)
+                    alloc_c_string(encoded)
+                },
+            }
+        }
+    }
+}
+
+/// Restores tokenized placeholders using the active shield's vault map.
+/// Caller MUST release with `iw_free_string`.
+@export("iw_restore_text")
+pub fn iw_restore_text(input: Option<std.ffi.CStr>) -> std.ffi.Ptr<u8> {
+    let text = match opt_cstr_to_str(input) {
+        .Some(s) => s,
+        .None => {
+            return provide { std.Unsafe } {
+                provide { CAlloc } {
+                    alloc_c_string("")
+                }
+            }
+        },
+    }
+    provide { std.Unsafe } {
+        provide { CAlloc } {
+            let handle = CAlloc.get_handle()
+            if handle == 0 {
+                return alloc_c_string(text)
+            }
+            let out = match std.hot.try_box_take<FfiShieldState>(handle) {
+                .Some(st) => {
+                    let restored = st.engine.restore(text, st.token_map)
+                    let _prev = std.hot.try_box_put(handle, move st)
+                    restored
+                },
+                .None => text,
+            }
+            alloc_c_string(out)
+        }
+    }
+}
+
+/// Switches the active compliance preset.
+/// Returns `0` on ok, `-1` invalid preset, `-2` policy locked, `-3` shield not started.
+@export("iw_set_preset")
+pub fn iw_set_preset(preset: Option<std.ffi.CStr>) -> i32 {
+    let preset_str = match opt_cstr_to_str(preset) {
+        .Some(s) => s,
+        .None => return -1,
+    }
+    let parsed = match iw.core.PresetId.from_str(preset_str) {
+        .Some(p) => p,
+        .None => return -1,
+    }
+    provide { CAlloc } {
+        let handle = CAlloc.get_handle()
+        if handle == 0 {
+            return -3
+        }
+        match std.hot.try_box_take<FfiShieldState>(handle) {
+            .None => -3,
+            .Some(st) => {
+                let code = try {
+                    st.engine.set_preset(parsed)?
+                    0
+                } catch {
+                    iw.core.ShieldError.PolicyLocked(_) => -2,
+                    _ => -1,
+                }
+                let _prev = std.hot.try_box_put(handle, move st)
+                code
+            },
+        }
+    }
+}
+
+/// Returns a JSON status snapshot of the shield. Caller MUST release with `iw_free_string`.
+@export("iw_shield_status")
+pub fn iw_shield_status() -> std.ffi.Ptr<u8> {
+    provide { std.Unsafe } {
+        provide { CAlloc } {
+            let handle = CAlloc.get_handle()
+            if handle == 0 {
+                let s = FfiStatusJson {
+                    running: false,
+                    version: iw.core.VERSION,
+                    active_preset: "full_sovereign",
+                    policy_locked: false,
+                    policy_version: 0,
+                    extra_rules_count: 0,
+                    blocked_ai_hosts_count: 0,
+                }
+                return alloc_c_string(std.json.encode(s))
+            }
+            let json = match std.hot.try_box_take<FfiShieldState>(handle) {
+                .Some(st) => {
+                    let ms = st.engine.managed_status()
+                    let running = st.running
+                    let _prev = std.hot.try_box_put(handle, move st)
+                    std.json.encode(FfiStatusJson {
+                        running,
+                        version: iw.core.VERSION,
+                        active_preset: ms.active_preset.as_str(),
+                        policy_locked: match ms.locked_preset { .Some(_) => true, .None => false },
+                        policy_version: ms.policy_version,
+                        extra_rules_count: ms.extra_rules_count,
+                        blocked_ai_hosts_count: ms.blocked_ai_hosts_count,
+                    })
+                },
+                .None => std.json.encode(FfiErrorJson { error: "shield state unavailable" }),
+            }
+            alloc_c_string(json)
+        }
+    }
+}
+
+/// Applies a JSON-encoded `ManagedPolicy`.
+/// Returns `0` on ok, `-1` invalid JSON/rules, `-3` shield not started.
+@export("iw_apply_managed_policy")
+pub fn iw_apply_managed_policy(policy_json: Option<std.ffi.CStr>) -> i32 {
+    let raw = match opt_cstr_to_str(policy_json) {
+        .Some(s) => s,
+        .None => return -1,
+    }
+    let wire = try {
+        std.json.decode<FfiPolicyJson>(raw)?
+    } catch {
+        _ => return -1,
+    }
+    let locked: Option<iw.core.PresetId> = match wire.locked_preset {
+        .None => .None,
+        .Some(ps) => {
+            if ps.len() == 0 {
+                .None
+            } else {
+                match iw.core.PresetId.from_str(ps) {
+                    .Some(p) => .Some(p),
+                    .None => return -1,
+                }
+            }
+        },
+    }
+    let policy = iw.core.ManagedPolicy {
+        policy_version: wire.policy_version,
+        locked_preset: locked,
+        extra_rules_yaml: wire.extra_rules_yaml,
+        blocked_ai_hosts: wire.blocked_ai_hosts,
+        custom_ai_hosts: wire.custom_ai_hosts,
+    }
+    provide { CAlloc } {
+        let handle = CAlloc.get_handle()
+        if handle == 0 {
+            return -3
+        }
+        match std.hot.try_box_take<FfiShieldState>(handle) {
+            .None => -3,
+            .Some(st) => {
+                let code = try {
+                    st.engine.apply_managed_policy(policy)?
+                    0
+                } catch {
+                    _ => -1,
+                }
+                let _prev = std.hot.try_box_put(handle, move st)
+                code
+            },
+        }
+    }
+}
+
+/// Clears any active enterprise managed policy lock.
+/// Returns `0` on ok, `-3` shield not started.
+@export("iw_clear_managed_policy")
+pub fn iw_clear_managed_policy() -> i32 {
+    provide { CAlloc } {
+        let handle = CAlloc.get_handle()
+        if handle == 0 {
+            return -3
+        }
+        match std.hot.try_box_take<FfiShieldState>(handle) {
+            .None => -3,
+            .Some(st) => {
+                st.engine.clear_managed_policy()
+                let _prev = std.hot.try_box_put(handle, move st)
+                0
+            },
+        }
+    }
+}
+
+/// Verifies the SQLite HMAC audit chain and returns a JSON `AuditVerifyReport`.
+/// Caller MUST release with `iw_free_string`.
+@export("iw_verify_audit")
+pub fn iw_verify_audit() -> std.ffi.Ptr<u8> {
+    provide { std.Unsafe } {
+        provide { CAlloc, std.sys.Host } {
+            let handle = CAlloc.get_handle()
+            if handle == 0 {
+                let empty = iw.core.AuditVerifyReport {
+                    configured: false,
+                    chain_intact: true,
+                    verified_count: 0,
+                    gdpr_redacted_count: 0,
+                    failures: Vec.new<str>(),
+                }
+                return alloc_c_string(std.json.encode(empty))
+            }
+            let st_opt = std.hot.try_box_take<FfiShieldState>(handle)
+            match st_opt {
+                .None => alloc_c_string(std.json.encode(FfiErrorJson { error: "shield state unavailable" })),
+                .Some(st) => {
+                    let db_path = st.db_path.clone()
+                    let pepper = st.pepper.clone()
+                    let _prev = std.hot.try_box_put(handle, move st)
+                    if db_path.len() == 0 {
+                        let empty = iw.core.AuditVerifyReport {
+                            configured: false,
+                            chain_intact: true,
+                            verified_count: 0,
+                            gdpr_redacted_count: 0,
+                            failures: Vec.new<str>(),
+                        }
+                        return alloc_c_string(std.json.encode(empty))
+                    }
+                    let report = try {
+                        provide { sql.sqlite.Open(db_path, .{}) } {
+                            iw.gateway.verify_audit_chain(pepper)?
+                        }
+                    } catch {
+                        iw.core.ShieldError.AuditError(m) => {
+                            let fails = Vec.new<str>()
+                            fails.push(m)
+                            iw.core.AuditVerifyReport { configured: true, chain_intact: false, verified_count: 0, gdpr_redacted_count: 0, failures: fails }
+                        },
+                        iw.core.ShieldError.StorageError(m) => {
+                            let fails = Vec.new<str>()
+                            fails.push(m)
+                            iw.core.AuditVerifyReport { configured: true, chain_intact: false, verified_count: 0, gdpr_redacted_count: 0, failures: fails }
+                        },
+                        _ => {
+                            let fails = Vec.new<str>()
+                            fails.push("audit verification failed")
+                            iw.core.AuditVerifyReport { configured: true, chain_intact: false, verified_count: 0, gdpr_redacted_count: 0, failures: fails }
+                        },
+                    }
+                    alloc_c_string(std.json.encode(report))
+                },
+            }
+        }
+    }
+}

@@ -1,0 +1,14 @@
+namespace iw.gateway
+
+/// Gateway package version aligned with IronWarden v1.4.0 Blood edition.
+pub const GATEWAY_VERSION: str = "1.4.0-blood"
+
+/// Returns true once the gateway package is linked and initialized.
+pub fn gateway_ready() -> bool {
+    true
+}
+
+/// Returns the gateway version string.
+pub fn gateway_version() -> str {
+    GATEWAY_VERSION
+}

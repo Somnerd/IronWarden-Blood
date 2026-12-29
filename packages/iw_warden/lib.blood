@@ -1,0 +1,9 @@
+namespace iw.warden
+
+/// Version string for the Blood v0.0.26 IronWarden PII firewall package.
+pub const WARDEN_VERSION: str = "1.4.0-blood"
+
+/// Lightweight readiness probe for package smoke checks.
+pub fn warden_ready() -> bool {
+    true
+}

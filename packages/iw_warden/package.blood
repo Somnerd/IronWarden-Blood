@@ -1,0 +1,10 @@
+Package {
+    name: "iw_warden"
+    version: "0.1.0"
+    caps: [.Random]
+    deps: [
+        Dep { name: "iw_core", caps: [.Random] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

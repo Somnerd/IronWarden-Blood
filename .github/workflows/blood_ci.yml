@@ -1,0 +1,86 @@
+name: Blood CI
+
+on:
+  push:
+    branches: [dev, main, "feat/**"]
+  pull_request:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.26"
+  BLOOD_TOOLCHAIN_AUTO: "1"
+
+jobs:
+  build-and-test:
+    name: Check, Lint, Prove & Build (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain & packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/blood
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-linux-x86_64-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ env.BLOOD_VERSION }}-linux-x86_64-
+
+      - name: Ensure Clang >= 16 and build tools
+        run: |
+          if ! command -v clang-18 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang-18 lld-18 curl tar
+          fi
+          echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          if [ ! -x "$HOME/.local/blood/blood" ]; then
+            DL_DIR="$(mktemp -d)"
+            BASE="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+            curl -fsSL "$BASE/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o "$DL_DIR/blood.tar.gz"
+            curl -fsSL "$BASE/SHA256SUMS.txt" -o "$DL_DIR/SHA256SUMS.txt"
+            (cd "$DL_DIR" && grep "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" SHA256SUMS.txt | sed "s/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz/blood.tar.gz/" | sha256sum -c -)
+            mkdir -p "$HOME/.local/blood"
+            tar -xzf "$DL_DIR/blood.tar.gz" -C "$HOME/.local/blood"
+            rm -rf "$DL_DIR"
+          fi
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Typecheck & ownership check workspace
+        run: blood --db /tmp/blood_db_ci check
+
+      - name: Lint workspace
+        run: blood --db /tmp/blood_db_ci lint
+
+      - name: Run tests & pkg/verify proofs
+        run: blood --db /tmp/blood_db_ci test --all-reaching
+
+      - name: Build native executable & C-ABI shared library
+        run: |
+          mkdir -p dist
+          blood --db /tmp/blood_db_ci build packages/iw_app --release -o dist/ironwarden-blood
+          blood --db /tmp/blood_db_ci build packages/iw_app --release --emit cdylib --emit-header dist/ironwarden_blood.h -o dist/libironwarden_blood_ffi.so
+          cp README.md SECURITY.md LICENSE dist/
+          ls -lh dist/
+
+      - name: Smoke test binary
+        run: |
+          ./dist/ironwarden-blood --version
+          ./dist/ironwarden-blood self-test
+
+      - name: Upload Linux x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ironwarden-blood-linux-x86_64
+          path: dist/
+          retention-days: 14
