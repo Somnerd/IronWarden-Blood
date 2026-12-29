@@ -1,0 +1,40 @@
+# Blood toolchain caches and build outputs
+.blood/
+target/
+build/
+out/
+
+# Databases and SQLite WAL files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Compiled binaries and shared libraries
+*.so
+*.dll
+*.dylib
+*.exe
+*.a
+*.o
+*.h.gen
+
+# Archives and bundles
+*.tar.gz
+*.zip
+*.tar.xz
+
+# Secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*~
