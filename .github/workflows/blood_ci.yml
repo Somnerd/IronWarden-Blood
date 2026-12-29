@@ -50,7 +50,7 @@ jobs:
             curl -fsSL "$BASE/SHA256SUMS.txt" -o "$DL_DIR/SHA256SUMS.txt"
             (cd "$DL_DIR" && grep "blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" SHA256SUMS.txt | sed "s/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz/blood.tar.gz/" | sha256sum -c -)
             mkdir -p "$HOME/.local/blood"
-            tar -xzf "$DL_DIR/blood.tar.gz" -C "$HOME/.local/blood" --strip-components=1
+            tar -xzf "$DL_DIR/blood.tar.gz" -C "$HOME/.local/blood"
             rm -rf "$DL_DIR"
           fi
           echo "$HOME/.local/blood" >> "$GITHUB_PATH"
